@@ -192,7 +192,51 @@ def sync_routine_pantry(db: Session, profile_id: str, today: Optional[date] = No
                 pantry_use.give_back(db, use.deductions)
                 db.delete(use)
         d += timedelta(days=1)
+    _sync_main_meals_pantry(db, profile_id, start, today, logs)
     db.commit()
+
+
+def _pantry_rows(db: Session, recipe_id: Optional[str]) -> list:
+    """Righe prese dalla dispensa di un pasto salvato (es. cena composta col
+    simulatore "Dalla dispensa"): [(nome, grammi, pantry_id)]."""
+    if not recipe_id:
+        return []
+    cand = db.query(CandidateRecipe).filter(CandidateRecipe.id == recipe_id).first()
+    data = getattr(cand, "recipe_data", None) if cand else None
+    content = (data or {}).get("content") if isinstance(data, dict) else None
+    out = []
+    for ing in content or []:
+        if isinstance(ing, dict) and ing.get("pantry_id"):
+            q = next(iter((ing.get("quantities") or {}).values()), {}) or {}
+            out.append((ing.get("name"), float(q.get("grams_equiv") or q.get("qty") or 0), ing.get("pantry_id")))
+    return out
+
+
+def _sync_main_meals_pantry(db: Session, profile_id: str, start: date, today: date, logs) -> None:
+    """Pranzo/cena composti con prodotti della dispensa: si scalano quando il
+    pasto è segnato mangiato, e tornano in dispensa se la registrazione sparisce
+    o cambia pasto. Il log ha slot "cena:<id pasto>"."""
+    done = {(u.date, u.slot): u for u in logs if ":" in (u.slot or "")}
+    d = start
+    while d <= today:
+        iso = d.isoformat()
+        for mt in ("pranzo", "cena"):
+            eaten = {e.consumed_recipe_id for e in _day_entries(db, profile_id, iso, mt)
+                     if e.type != "skipped" and e.consumed_recipe_id}
+            wanted = {f"{mt}:{rid}" for rid in eaten if _pantry_rows(db, rid)}
+            for (ud, slot), use in done.items():
+                if ud == iso and slot.startswith(mt + ":") and slot not in wanted:
+                    pantry_use.give_back(db, use.deductions)
+                    db.delete(use)
+            for slot in wanted:
+                if (iso, slot) in done:
+                    continue
+                ded = []
+                for name, grams, pid in _pantry_rows(db, slot.split(":", 1)[1]):
+                    ded += pantry_use.take(db, name, grams, pid)
+                db.add(PantryUse(id=str(uuid.uuid4()), profile_id=profile_id, date=iso,
+                                 slot=slot, deductions=ded))
+        d += timedelta(days=1)
 
 
 @router.get("/")

@@ -892,6 +892,12 @@ input[type="checkbox"] { accent-color: var(--primary); }
 .sim-option b.sim-ok { color: var(--success); }
 .sim-option b.sim-warn { color: var(--warning); }
 .sim-option b.sim-bad { color: var(--danger); }
+.sim-pantry-list { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.sim-pantry-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border, #eee); }
+.sim-pantry-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sim-pantry-name small { display: block; }
+.sim-pantry-btns { display: flex; gap: 4px; flex-shrink: 0; }
+.sim-plate { margin-top: 8px; padding: 8px; border-radius: 8px; background: var(--primary-softer); display: flex; flex-direction: column; gap: 4px; }
 .sim-tips { margin: 0; padding-left: 18px; font-size: 13px; color: var(--text-2); }
 .sim-result { margin-top: 14px; border: 1px solid var(--border); border-left: 4px solid var(--border-strong);
   border-radius: 10px; padding: 12px; background: var(--surface); }

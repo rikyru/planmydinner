@@ -6,7 +6,10 @@ import { defineComponent } from 'vue';
  *  - "Cosa mangio": descrizione libera o pasto salvato -> bilancio;
  *  - "Consigliami": dove mangi (es. cinese) -> 3 ordini dimensionati sulla quota;
  *  - "Mensa": dato l'altro pasto (es. stasera pizza), un vassoio per tipo di
- *    secondo dallo storico mensa, così qualunque cosa ci sia sai cosa prendere.
+ *    secondo dallo storico mensa, così qualunque cosa ci sia sai cosa prendere;
+ *  - "Dalla dispensa": combinazioni proposte dei prodotti in casa (es. ½ pizza
+ *    surgelata + fiocchi di latte) o componi tu, anche scansionando un codice a
+ *    barre; valori dall'etichetta e, quando lo segni mangiato, si scala la dispensa.
  * "Mettilo nel piano" / "Pasto libero" lo mettono nello slot SENZA segnarlo
  * mangiato: lo si registra dopo, come ogni pasto del piano.
  * Eventi: 'saved' dopo la registrazione, 'close'.
@@ -36,6 +39,7 @@ const SimulateModal = defineComponent({
                     <button class="chip" :class="{ 'chip--on': mode === 'eat' }" @click="mode = 'eat'">Cosa mangio</button>
                     <button class="chip" :class="{ 'chip--on': mode === 'advice' }" @click="mode = 'advice'">Consigliami cosa prendere</button>
                     <button class="chip" :class="{ 'chip--on': mode === 'mensa' }" @click="mode = 'mensa'">🍱 Mensa: cosa prendo</button>
+                    <button class="chip" :class="{ 'chip--on': mode === 'pantry' }" @click="openPantry">🥫 Dalla dispensa</button>
                 </div>
 
                 <!-- Cosa mangio: descrizione o pasto salvato -->
@@ -76,6 +80,51 @@ const SimulateModal = defineComponent({
                         <button v-if="mensaRes.other && mensaRes.other.ingredients" class="btn-secondary" :disabled="busy"
                                 @click="takeOther">📅 Metti «{{ mensaRes.other.name }}» {{ mensaRes.other.meal_type === 'cena' ? 'a cena' : 'a pranzo' }} come pasto libero</button>
                     </div>
+                </div>
+
+                <!-- Dalla dispensa: proposte + componi tu -->
+                <div v-else-if="mode === 'pantry'">
+                    <div v-if="!pantryRes" class="sim-hint"><template v-if="busy">Guardo cosa c'è in dispensa…</template></div>
+                    <template v-else>
+                        <div class="sim-hint">Quota per {{ slot === 'pranzo' ? 'il pranzo' : 'la cena' }}: ~{{ pantryRes.quota_kcal }} kcal<template v-if="pantryRes.protein_quota_g">, ~{{ pantryRes.protein_quota_g }} g proteine</template>. Valori dall'etichetta 📦 dove ci sono.</div>
+                        <div v-if="pantryRes.options.length" class="sim-advice">
+                            <div class="sim-hint"><strong>Proposte</strong> con quello che hai:</div>
+                            <div v-for="(o, i) in pantryRes.options" :key="i" class="recipe-option sim-option"
+                                 :class="{ 'sim-picked': result === o }" @click="result = o">
+                                <strong>{{ o.name }}</strong>
+                                <span><b :class="levelClass(o)">~{{ o.meal.kcal }} kcal</b> · P {{ o.meal.protein_g }} g · C {{ o.meal.carbs_g }} g · G {{ o.meal.fat_g }} g</span>
+                            </div>
+                        </div>
+                        <div class="sim-hint" style="margin-top:10px;"><strong>Componi tu</strong> (tocca una porzione per aggiungerla):</div>
+                        <div class="sim-input">
+                            <input v-model="pantryFilter" placeholder="cerca in dispensa…">
+                            <button class="btn-secondary" :disabled="busy || productLoading" @click="startScan">📷 Codice a barre</button>
+                        </div>
+                        <div class="sim-pantry-list">
+                            <div v-for="p in pantryShown" :key="p.pantry_id" class="sim-pantry-row">
+                                <span class="sim-pantry-name" :title="p.name">{{ p.label ? '📦 ' : '' }}{{ p.short_name }}
+                                    <small class="sim-hint">{{ p.available_g ? p.available_g + ' g' : p.available + ' ' + p.unit }}<template v-if="p.pack_g && p.pack_g !== p.available_g"> (conf. {{ p.pack_g }} g)</template><template v-if="p.per_100g"> · {{ Math.round(p.per_100g.kcal) }} kcal/100 g</template></small>
+                                </span>
+                                <span class="sim-pantry-btns">
+                                    <template v-if="p.pack_g">
+                                        <button v-for="f in fractions(p)" :key="f.label" class="chip" @click="addToPlate(p, f.grams)">{{ f.label }}</button>
+                                    </template>
+                                    <button v-else class="chip" @click="addToPlate(p, 100)">+ 100 g</button>
+                                </span>
+                            </div>
+                            <div v-if="!pantryShown.length" class="sim-hint">Niente in dispensa con questo nome.</div>
+                        </div>
+                        <div v-if="plate.length" class="sim-plate">
+                            <div class="sim-hint"><strong>Nel piatto</strong></div>
+                            <div v-for="(it, idx) in plate" :key="idx" class="custom-row">
+                                <span style="flex:2">{{ it.per_100g ? '📦 ' : '' }}{{ it.short }}</span>
+                                <input v-model.number="it.grams" type="number" min="0" step="10" style="width:80px"> g
+                                <span class="sim-hint" style="width:70px;text-align:right">{{ it.per_100g ? Math.round(it.per_100g.kcal * (it.grams || 0) / 100) + ' kcal' : '' }}</span>
+                                <button @click="plate.splice(idx, 1)" class="btn-secondary">✕</button>
+                            </div>
+                            <button class="btn-primary" :disabled="busy || !plate.some(i => i.grams > 0)" @click="simulatePlate">{{ busy ? '…' : 'Simula «' + plateName + '»' }}</button>
+                        </div>
+                    </template>
                 </div>
 
                 <!-- Consigliami -->
@@ -155,14 +204,44 @@ const SimulateModal = defineComponent({
 
                 <button @click="$emit('close')" class="btn-secondary" style="margin-top:12px;">Chiudi</button>
             </div>
+
+            <!-- Scanner codice a barre (prodotto non in dispensa o per i valori giusti) -->
+            <div v-if="scanning" class="modal-overlay" @click.self="stopScan">
+                <div class="modal" style="max-width:420px;">
+                    <h3>Inquadra il codice a barre</h3>
+                    <video ref="video" autoplay playsinline muted
+                           style="width:100%;border-radius:8px;background:#000;max-height:50vh;"></video>
+                    <p class="hint">Oppure inserisci il codice a mano:</p>
+                    <div style="display:flex;gap:6px;">
+                        <input v-model="manualCode" placeholder="Es. 8001120..." style="flex:1;" inputmode="numeric"
+                               @keyup.enter="productFromCode(manualCode)">
+                        <button class="btn-sm btn-primary" @click="productFromCode(manualCode)">Cerca</button>
+                    </div>
+                    <div style="margin-top:10px;"><button class="btn-secondary" @click="stopScan">Chiudi</button></div>
+                </div>
+            </div>
         </div>
     `,
     data() {
         return { slot: this.mealType || 'cena', mode: 'eat', description: '', place: '', notes: '',
                  busy: false, error: null, result: null, advice: null, saved: [],
-                 otherDesc: '', mensaRes: null };
+                 otherDesc: '', mensaRes: null,
+                 pantryRes: null, pantryFilter: '', plate: [], scanning: false, manualCode: '', productLoading: false };
     },
     computed: {
+        pantryShown() {
+            const q = this.pantryFilter.trim().toLowerCase();
+            const list = (this.pantryRes?.products || []);
+            return q ? list.filter(p => p.name.toLowerCase().includes(q)) : list;
+        },
+        plateName() {
+            return this.plate.filter(i => i.grams > 0).map(i => {
+                if (i.pack_g && Math.abs(i.grams - i.pack_g / 2) < 1) return '½ ' + i.short;
+                if (i.pack_g && Math.abs(i.grams - i.pack_g / 4) < 1) return '¼ ' + i.short;
+                if (i.pack_g && Math.abs(i.grams - i.pack_g) < 1) return i.short;
+                return i.short + ' (' + Math.round(i.grams) + ' g)';
+            }).join(' + ');
+        },
         scaleMax() {
             const r = this.result;
             if (!r || !r.target) return 1;
@@ -170,6 +249,7 @@ const SimulateModal = defineComponent({
         },
     },
     mounted() { this.loadSaved(); },
+    beforeUnmount() { this.stopScan(); },
     methods: {
         levelClass(r) { return LEVEL_CLASS[r?.verdict?.level] || ''; },
         seg(kcal) { return { width: Math.max(0, kcal / this.scaleMax * 100) + '%' }; },
@@ -203,6 +283,11 @@ const SimulateModal = defineComponent({
             this.slot = t;
             // stesso pasto, altro slot: ricalcola il bilancio (senza LLM)
             if (this.mode === 'mensa' && this.mensaRes) { this.result = null; await this.mensa(); }
+            else if (this.mode === 'pantry' && this.pantryRes) {
+                const cur = this.result;
+                await this.loadPantry();
+                if (cur) { this.result = cur; await this.recompute(); }
+            }
             else if (this.advice && this.place.trim()) { this.result = null; await this.suggest(); }
             else if (this.result) await this.recompute();
         },
@@ -239,6 +324,96 @@ const SimulateModal = defineComponent({
             this.result = null;
             const r = await this.post('/simulate/mensa', { other_description: this.otherDesc.trim() || null });
             if (r) this.mensaRes = r;
+        },
+        // ---- Dalla dispensa
+        async openPantry() {
+            this.mode = 'pantry';
+            this.result = null;
+            if (!this.pantryRes) await this.loadPantry();
+        },
+        async loadPantry() {
+            const r = await this.post('/simulate/pantry', {});
+            if (r) this.pantryRes = r;
+        },
+        fractions(p) {
+            const out = [];
+            if (p.pack_g >= 200) out.push({ label: '¼', grams: Math.round(p.pack_g / 4) });
+            out.push({ label: '½', grams: Math.round(p.pack_g / 2) });
+            out.push({ label: 'intera', grams: p.pack_g });
+            return out.filter(f => !p.available_g || f.grams <= p.available_g + 0.5);
+        },
+        addToPlate(p, grams) {
+            const it = this.plate.find(i => (p.pantry_id && i.pantry_id === p.pantry_id) || i.name === p.name);
+            if (it) { it.grams = grams; return; }
+            this.plate.push({ name: p.name, short: p.short_name || p.name, grams, pack_g: p.pack_g || null,
+                              pantry_id: p.label ? p.pantry_id : null, per_100g: p.per_100g || null,
+                              food_group: p.food_group || 'altro' });
+        },
+        async simulatePlate() {
+            const ingredients = this.plate.filter(i => i.grams > 0).map(i => ({
+                name: i.name, food_group: i.food_group || 'altro', grams: i.grams,
+                pantry_id: i.pantry_id || null,
+                // valori per 100 g da etichetta: dalla dispensa li rilegge il server, dal barcode servono qui
+                per_100g: i.pantry_id ? null : (i.from_barcode ? i.per_100g : null) }));
+            const r = await this.post('/simulate/meal', { name: this.plateName, ingredients });
+            if (r) this.result = r;
+        },
+        async startScan() {
+            this.manualCode = '';
+            this.scanning = true;
+            if (!('BarcodeDetector' in window)) {
+                this.toast.add('Scanner non supportato dal browser: scrivi il codice.', 'info');
+                return;
+            }
+            try {
+                this._stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+                await this.$nextTick();
+                const video = this.$refs.video;
+                video.srcObject = this._stream;
+                const detector = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
+                const tick = async () => {
+                    if (!this.scanning) return;
+                    try {
+                        const codes = await detector.detect(video);
+                        if (codes && codes.length) { this.productFromCode(codes[0].rawValue); return; }
+                    } catch (_) { /* frame non pronto */ }
+                    this._detectTimer = setTimeout(tick, 400);
+                };
+                this._detectTimer = setTimeout(tick, 600);
+            } catch (_) {
+                this.toast.add('Fotocamera non disponibile: scrivi il codice.', 'info');
+            }
+        },
+        stopScan() {
+            this.scanning = false;
+            clearTimeout(this._detectTimer);
+            if (this._stream) { this._stream.getTracks().forEach(t => t.stop()); this._stream = null; }
+        },
+        async productFromCode(code) {
+            code = (code || '').trim();
+            if (!code) return;
+            this.stopScan();
+            this.productLoading = true;
+            try {
+                const resp = await window.apiFetch('/routine/product/' + encodeURIComponent(code));
+                const p = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(p.detail || resp.statusText);
+                if (!p.found || !p.nutrition) {
+                    this.toast.add('Prodotto non trovato o senza valori nutrizionali (' + code + ').', 'info');
+                    return;
+                }
+                // se è in dispensa (stesso codice) si usa quella riga, così poi si scala
+                const inPantry = (this.pantryRes?.products || []).find(x => x.barcode && x.barcode === p.barcode);
+                if (inPantry) { this.addToPlate(inPantry, inPantry.pack_g || p.grams || 100); return; }
+                const short = (p.name || '').split('·')[0].trim() || p.name;
+                this.plate.push({ name: p.name, short, grams: p.grams || 100, pack_g: p.grams || null,
+                                  pantry_id: null, per_100g: p.nutrition, from_barcode: true, food_group: 'altro' });
+                this.toast.add('«' + short + '»: valori dal codice a barre', 'success');
+            } catch (e) {
+                this.toast.add('Errore: ' + e.message, 'error');
+            } finally {
+                this.productLoading = false;
+            }
         },
         async takeOther() {
             // l altro pasto deciso (es. la pizza) nel piano come pasto libero, con la stima già fatta

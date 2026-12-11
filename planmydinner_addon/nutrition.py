@@ -404,6 +404,37 @@ def _has_added_fat(ingredients: List[Dict[str, Any]]) -> bool:
     return False
 
 
+# Cibi che si mangiano così come sono: un pasto fatto SOLO di questi (es.
+# fiocchi di latte, yogurt e frutta, bresaola) non ha olio di cottura.
+_NO_COOK_RE = re.compile(
+    r"\b(fiocchi di latte|yogurt|skyr|kefir|ricott\w*|mozzarell\w*|burrata|stracchino|quark|"
+    r"bresaola|prosciutto( crudo| cotto)?|speck|fesa di tacchino|tonno (in scatola|al naturale)|"
+    r"frutta|mel[ae]|banan[ae]|per[ae]|arance?|arancia|kiwi|pane|crackers?|gallette|"
+    r"fette biscottate|latte)\b")
+# Valori da etichetta (prodotto della dispensa o da codice a barre): il prodotto
+# è già quello che è (pizza surgelata, piatto pronto), non ci si aggiunge olio.
+_LABEL_SOURCES = ("pantry", "barcode", "etichetta")
+
+
+def _skip_cooking_fat(ingredients: List[Dict[str, Any]]) -> bool:
+    """True se al pasto NON va aggiunto l'olio di cottura di default: ha già un
+    grasso, oppure ogni ingrediente è un prodotto con valori da etichetta o un
+    cibo che non si cucina."""
+    if _has_added_fat(ingredients):
+        return True
+    if not ingredients:
+        return False
+    for ing in ingredients:
+        src = ((ing.get("nutrition") or {}).get("source") or "") if isinstance(ing.get("nutrition"), dict) else ""
+        if src in _LABEL_SOURCES:
+            continue
+        name = (ing.get("name") or "").lower().replace("_", " ")
+        if _NO_COOK_RE.match(name.strip()):   # il cibo è all'inizio del nome
+            continue
+        return False
+    return True
+
+
 def compute_recipe_nutrition(
     content: Union[List, Dict, None],
     profile_id: str,
@@ -449,7 +480,7 @@ def compute_recipe_nutrition(
         return None
 
     cooking_fat_added = False
-    if add_cooking_fat_g and add_cooking_fat_g > 0 and not _has_added_fat(ingredients):
+    if add_cooking_fat_g and add_cooking_fat_g > 0 and not _skip_cooking_fat(ingredients):
         oil = NUTRITION_TABLE["olio"]
         factor = add_cooking_fat_g / 100.0
         for k in NUTRITION_KEYS:
@@ -498,7 +529,7 @@ def recipe_nutrition_split(
             bucket[k] += nutrition[k] * factor
     if matched == 0:
         return None
-    if add_cooking_fat_g and add_cooking_fat_g > 0 and not _has_added_fat(ingredients):
+    if add_cooking_fat_g and add_cooking_fat_g > 0 and not _skip_cooking_fat(ingredients):
         oil = NUTRITION_TABLE["olio"]
         f = add_cooking_fat_g / 100.0
         for k in NUTRITION_KEYS:
@@ -653,7 +684,7 @@ def _meal_parts(content, profile_id: str, scale: float, llm_gateway: Any,
             **{k: n[k] * grams / 100.0 for k in NUTRITION_KEYS},
             "per100": {k: n[k] for k in NUTRITION_KEYS},
         })
-    if parts and add_cooking_fat_g > 0 and not _has_added_fat(ingredients):
+    if parts and add_cooking_fat_g > 0 and not _skip_cooking_fat(ingredients):
         oil = NUTRITION_TABLE["olio"]
         parts.append({
             "name": "olio di cottura", "key": "olio", "food_group": "condimenti",

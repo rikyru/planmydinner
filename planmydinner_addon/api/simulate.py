@@ -15,8 +15,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel as _BaseModel
 from sqlalchemy.orm import Session
 
-from ..database import CandidateRecipe, get_db
-from ..nutrition import compute_recipe_nutrition
+from .. import pantry_use
+from ..database import CandidateRecipe, PantryItem, get_db
+from ..nutrition import compute_recipe_nutrition, lookup_nutrition_table
 from .consumption import PhotoIngredient, _is_mensa_candidate, _mensa_content
 from .integration import MAIN_MEALS, get_integration_summary
 
@@ -186,6 +187,20 @@ def _day(request: Request, db: Session, profile_id: str, d: date):
     return (s.get("days") or [{}])[0], s.get("targets") or {}
 
 
+def _with_labels(ingredients: List[PhotoIngredient], db: Session) -> List[PhotoIngredient]:
+    """Gli ingredienti presi dalla dispensa usano i valori per 100 g attuali del
+    prodotto (se ce li ha); se il prodotto non c'è più resta la copia mandata."""
+    out = []
+    for ing in ingredients:
+        if ing.pantry_id:
+            item = db.query(PantryItem).filter(PantryItem.id == ing.pantry_id).first()
+            per = (item.nutrition or {}) if item else {}
+            if per.get("kcal") is not None:
+                ing = ing.model_copy(update={"per_100g": {k: float(per.get(k) or 0) for k in KEYS}})
+        out.append(ing)
+    return out
+
+
 def _nutrition(ingredients: List[PhotoIngredient], profile_id: str, gw) -> Dict[str, float]:
     n = compute_recipe_nutrition(_mensa_content(ingredients, profile_id), profile_id, llm_gateway=gw)
     if not n or not n.get("kcal"):
@@ -219,8 +234,11 @@ def simulate_meal(body: SimulateBody, request: Request, profile_id: str, meal_ty
         for ing in data.get("content") or []:
             q = ing.get("quantities") or {}
             qty = q.get(profile_id) or next(iter(q.values()), {}) or {}
+            label = ing.get("nutrition") if (ing.get("nutrition") or {}).get("source") in ("pantry", "barcode") else None
             ingredients.append(PhotoIngredient(name=ing.get("name"), food_group=ing.get("food_group") or "altro",
-                                               grams=float(qty.get("grams_equiv") or qty.get("qty") or 0)))
+                                               grams=float(qty.get("grams_equiv") or qty.get("qty") or 0),
+                                               pantry_id=ing.get("pantry_id"),
+                                               per_100g={k: label[k] for k in KEYS} if label else None))
     if not ingredients:
         desc = (body.description or "").strip()
         if len(desc) < 3:
@@ -232,6 +250,7 @@ def simulate_meal(body: SimulateBody, request: Request, profile_id: str, meal_ty
             raise HTTPException(status_code=422, detail="Non riconosco un pasto nella descrizione.")
         name = res["name"]
         ingredients = [PhotoIngredient(**i) for i in res["ingredients"]]
+    ingredients = _with_labels(ingredients, db)
     nutrition = _nutrition(ingredients, profile_id, gw)
     day, targets = _day(request, db, profile_id, target_date or date.today())
     return {"name": name or "Pasto", "ingredients": [i.model_dump() for i in ingredients],
@@ -538,7 +557,8 @@ def choose_meal(body: ChooseBody, profile_id: str, meal_type: str,
     if not ings:
         raise HTTPException(status_code=422, detail="Serve almeno un ingrediente.")
     d = target_date or date.today()
-    content = _mensa_content(ings, profile_id)
+    from_pantry = any(i.pantry_id for i in ings)
+    content = _mensa_content(_with_labels(ings, db), profile_id)
     if body.as_free_meal:
         cand = CandidateRecipe(id=str(uuid.uuid4()), status="draft_structured", recipe_data={
             "name": name, "description": f"Pasto libero (stima automatica): {name}",
@@ -554,7 +574,8 @@ def choose_meal(body: ChooseBody, profile_id: str, meal_type: str,
             if data and (data.get("name") or "").strip().lower() == name.lower():
                 cand = existing
                 break
-        recipe_data = {"name": name, "description": "Pasto fuori casa (dal simulatore)",
+        recipe_data = {"name": name, "description": ("Dalla dispensa (dal simulatore)" if from_pantry
+                                                     else "Pasto fuori casa (dal simulatore)"),
                        "is_composed_dish": False, "content": content, "steps": [],
                        "total_time_minutes": 0, "difficulty": "sconosciuto",
                        "tags": {"mensa": ["true"]}, "plan_eligible": False}
@@ -575,3 +596,186 @@ def choose_meal(body: ChooseBody, profile_id: str, meal_type: str,
     db.add(plan)
     db.commit()
     return {"recipe_id": cand.id, "free_meal": body.as_free_meal}
+
+
+# ---------------------------------------------------------------------------
+# "Cosa ceno con quello che ho?" — i prodotti della dispensa (una voce per
+# prodotto, anche se scansionato più volte) con la confezione e i valori da
+# etichetta, e le combinazioni di 1-2 prodotti a porzioni semplici (½ o intera
+# confezione) che meglio stanno nella quota del pasto. Niente LLM.
+# ---------------------------------------------------------------------------
+
+# non sono una cena: dolci, bevande, colazione
+_NOT_A_MEAL = ("cioccolat", "biscott", "bevanda", "succo", "musli", "muesli", "cereal", "merendin",
+               "gelato", "caramell", "marmellat", "nutella", "crema spalmabile", "caffè", "caffe",
+               "tè ", "the ", "zucchero", "miele", "farina", "lievito", "olio", "aceto", "sale",
+               "spezie", "yogurt", "budino", "snack", "barrett", "patatine", "wafer", "torta")
+_VEG_CATS = ("verdure", "verdura", "ortaggi", "frutta")
+MAX_PORTION_G = 350      # oltre, la confezione intera non è "una porzione"
+BIG_PACK_PORTIONS = (150, 250)
+
+
+def _clean_name(name: str) -> str:
+    return (name or "").split("·")[0].strip() or (name or "").strip()
+
+
+def pantry_products(items, lookup=lookup_nutrition_table) -> List[Dict[str, Any]]:
+    """Una voce per prodotto (stesso nome = stesso prodotto): disponibile in
+    totale, confezione (la riga più grande), valori per 100 g (etichetta, o
+    tabella locale per nome). Funzione pura sulle righe della dispensa."""
+    groups: Dict[str, Dict[str, Any]] = {}
+    # prima le righe a peso: se lo stesso prodotto c'è anche "a pezzi" vince il peso
+    items = sorted(items, key=lambda p: (p.unit or "").lower() not in ("g", "ml", "kg", "l"))
+    for p in items:
+        qty = float(p.quantity or 0)
+        if qty <= 0:
+            continue
+        key = pantry_use.norm_name(p.name)
+        unit = (p.unit or "").lower()
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"pantry_id": p.id, "name": p.name, "unit": unit, "available": 0.0,
+                               "pack": 0.0, "category": p.category, "per_100g": None, "label": False,
+                               "expires": p.expiration_date, "barcode": p.barcode}
+        if unit != g["unit"]:
+            continue
+        g["available"] += qty
+        g["pack"] = max(g["pack"], qty)
+        if p.expiration_date and (not g["expires"] or p.expiration_date < g["expires"]):
+            g["expires"] = p.expiration_date
+        n = p.nutrition or {}
+        if n.get("kcal") is not None and not g["label"]:
+            g["per_100g"] = {k: float(n.get(k) or 0) for k in KEYS}
+            g["label"] = True
+            g["pantry_id"] = p.id
+            g["barcode"] = p.barcode or g["barcode"]
+    out = []
+    for g in groups.values():
+        u = g["unit"]
+        mult = 1000.0 if u in ("kg", "l") else 1.0 if u in ("g", "ml") else None
+        g["available_g"] = round(g["available"] * mult) if mult else None
+        g["pack_g"] = round(g["pack"] * mult) if mult else None
+        if g["per_100g"] is None:
+            t = lookup(_clean_name(g["name"]))
+            if t:
+                g["per_100g"] = {k: float(t.get(k) or 0) for k in KEYS}
+        out.append(g)
+    out.sort(key=lambda g: (g["per_100g"] is None, _clean_name(g["name"]).lower()))
+    return out
+
+
+def _portions(prod: Dict[str, Any]) -> List[tuple]:
+    """(etichetta, grammi) proposti per un prodotto: ½ e intera confezione, o
+    porzioni fisse per le confezioni grandi; mai oltre quanto ce n'è."""
+    pack, avail = prod.get("pack_g"), prod.get("available_g")
+    if not pack or not avail:
+        return []
+    if pack <= MAX_PORTION_G:
+        opts = [("½", pack / 2), ("", float(pack))]
+    else:
+        opts = [("", float(g)) for g in BIG_PACK_PORTIONS]
+    return [(lbl, round(g)) for lbl, g in opts if g <= avail + 1e-6]
+
+
+def _is_meal_food(prod: Dict[str, Any]) -> bool:
+    n = " " + (prod.get("name") or "").lower() + " "
+    return not any(w in n for w in _NOT_A_MEAL)
+
+
+def _is_veg(prod: Dict[str, Any]) -> bool:
+    return (prod.get("category") or "").lower() in _VEG_CATS
+
+
+def _portion_name(lbl: str, prod: Dict[str, Any], grams: float) -> str:
+    name = _clean_name(prod["name"])
+    if lbl == "½":
+        return f"½ {name}"
+    if prod.get("pack_g") and grams == prod["pack_g"]:
+        return name
+    return f"{name} ({round(grams)} g)"
+
+
+def pantry_combos(products: List[Dict[str, Any]], room: Optional[float], protein_quota: Optional[float],
+                  today: Optional[date] = None, limit: int = 6) -> List[Dict[str, Any]]:
+    """Combinazioni di 1-2 prodotti (porzioni semplici) ordinate per quanto stanno
+    in `room` kcal con proteine sufficienti; un piatto solo di verdure non è una
+    cena. Funzione pura: ritorna {name, ingredients, nutrition, score}."""
+    from itertools import combinations
+    today = today or date.today()
+    foods = [p for p in products if p.get("per_100g") and _is_meal_food(p) and _portions(p)]
+    choices = []   # (prodotto, etichetta, grammi)
+    for p in foods:
+        for lbl, g in _portions(p):
+            choices.append((p, lbl, g))
+
+    def score_of(parts):
+        n = {k: sum(p["per_100g"][k] * g / 100.0 for p, _, g in parts) for k in KEYS}
+        k = n["kcal"]
+        s = 0.0
+        if room:
+            s += 2.0 * max(0.0, k - room) + 0.7 * max(0.0, room - 80 - k)
+        if protein_quota:
+            s += 6.0 * max(0.0, 0.75 * protein_quota - n["protein_g"])
+        # grassi: tetto ~35% delle kcal del pasto (formaggi + pizza sforano presto)
+        s += 6.0 * max(0.0, n["fat_g"] - 0.35 * k / 9.0)
+        s += 40.0 * (len(parts) - 1)        # più semplice è meglio, a parità
+        for p, _, _ in parts:               # prima ciò che scade
+            try:
+                days = (date.fromisoformat(p["expires"]) - today).days if p.get("expires") else None
+            except ValueError:
+                days = None
+            if days is not None and days <= 3:
+                s -= 50.0
+        return n, s
+
+    seen, scored = set(), []
+    singles = [(c,) for c in choices if not _is_veg(c[0])]
+    pairs = [(a, b) for a, b in combinations(choices, 2)
+             if a[0] is not b[0] and not (_is_veg(a[0]) and _is_veg(b[0]))]
+    for parts in singles + pairs:
+        n, s = score_of(parts)
+        if n["kcal"] < 150:
+            continue
+        scored.append((s, parts, n))
+    scored.sort(key=lambda x: x[0])
+    out = []
+    for s, parts, n in scored:
+        sig = tuple(sorted(pantry_use.norm_name(p["name"]) for p, _, _ in parts))
+        if sig in seen:          # per ogni insieme di prodotti, solo la porzione migliore
+            continue
+        seen.add(sig)
+        out.append({
+            "name": " + ".join(_portion_name(lbl, p, g) for p, lbl, g in parts),
+            "ingredients": [{"name": p["name"], "food_group": "verdura" if _is_veg(p) else _food_group(p["name"]),
+                             "grams": g, "pantry_id": p["pantry_id"] if p.get("label") else None,
+                             "per_100g": p["per_100g"] if p.get("label") else None}
+                            for p, _, g in parts],
+            "nutrition": {k: round(v, 1) for k, v in n.items()}, "score": round(s, 1)})
+        if len(out) >= limit:
+            break
+    return out
+
+
+@router.post("/pantry")
+def pantry_options(request: Request, profile_id: str, meal_type: str = "cena",
+                   target_date: Optional[date] = None, db: Session = Depends(get_db)):
+    """I prodotti in dispensa per comporre il pasto e le combinazioni proposte,
+    ognuna col bilancio della giornata come /simulate/meal."""
+    if meal_type not in MAIN_MEALS:
+        raise HTTPException(status_code=422, detail="meal_type deve essere pranzo o cena.")
+    d = target_date or date.today()
+    products = pantry_products(db.query(PantryItem).all())
+    day, targets = _day(request, db, profile_id, d)
+    probe = simulate_day(day, targets, meal_type, {k: 0.0 for k in KEYS})
+    room, pq = probe.get("quota_kcal"), probe.get("protein_quota_g")
+    options = []
+    for c in pantry_combos(products, room, pq, d):
+        options.append({"name": c["name"], "ingredients": c["ingredients"],
+                        **simulate_day(day, targets, meal_type, c["nutrition"])})
+    return {"quota_kcal": room, "protein_quota_g": pq,
+            "products": [{"pantry_id": p["pantry_id"], "name": p["name"], "short_name": _clean_name(p["name"]),
+                          "category": p["category"], "unit": p["unit"], "available": p["available"],
+                          "available_g": p["available_g"], "pack_g": p["pack_g"], "label": p["label"],
+                          "per_100g": p["per_100g"], "expires": p["expires"], "barcode": p["barcode"],
+                          "food_group": "verdura" if _is_veg(p) else _food_group(p["name"])} for p in products],
+            "options": options}

@@ -307,6 +307,10 @@ class PhotoIngredient(_BaseModel):
     name: str
     food_group: str = "altro"
     grams: float
+    # prodotto della dispensa: valori per 100 g dall'etichetta (e si scala quando
+    # il pasto viene mangiato); oppure scansionato al volo dal codice a barre
+    pantry_id: Optional[str] = None
+    per_100g: Optional[dict] = None
 
 
 class MensaMealSave(_BaseModel):
@@ -322,14 +326,24 @@ class MensaMealSave(_BaseModel):
 
 
 def _mensa_content(ingredients: List[PhotoIngredient], profile_id: str) -> list:
-    return [
-        {
+    out = []
+    for ing in ingredients:
+        if ing.grams <= 0:
+            continue
+        row = {
             "name": ing.name,
             "food_group": ing.food_group,
             "quantities": {profile_id: {"qty": float(ing.grams), "unit": "g", "grams_equiv": float(ing.grams)}},
         }
-        for ing in ingredients if ing.grams > 0
-    ]
+        per = ing.per_100g or {}
+        if per.get("kcal") is not None:
+            # valori da etichetta: hanno la precedenza sulla tabella e sulla stima dal nome
+            row["nutrition"] = {**{k: float(per.get(k) or 0) for k in ("kcal", "protein_g", "carbs_g", "fat_g")},
+                                "source": "pantry" if ing.pantry_id else "barcode"}
+        if ing.pantry_id:
+            row["pantry_id"] = ing.pantry_id
+        out.append(row)
+    return out
 
 
 def _is_mensa_candidate(cand: CandidateRecipe) -> Optional[dict]:
