@@ -601,12 +601,10 @@ def update_mensa_meal(candidate_id: str, body: MensaMealUpdate, db: Session = De
     for ing in body.ingredients:
         if ing.grams <= 0:
             continue
-        content.append({
-            "name": ing.name,
-            "food_group": ing.food_group,
-            "quantities": {pk: {"qty": float(ing.grams), "unit": "g", "grams_equiv": float(ing.grams)}
-                           for pk in profile_keys},
-        })
+        row = _mensa_content([ing], next(iter(profile_keys)))[0]   # tiene etichetta/dispensa
+        row["quantities"] = {pk: {"qty": float(ing.grams), "unit": "g", "grams_equiv": float(ing.grams)}
+                             for pk in profile_keys}
+        content.append(row)
     updated = {**data, "name": body.name.strip(), "content": content}
     if body.plan_eligible is not None:
         updated["plan_eligible"] = bool(body.plan_eligible)

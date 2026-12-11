@@ -102,3 +102,18 @@ def test_pantry_dinner_uses_label_values_and_is_deducted_when_eaten(client, setu
         assert db.query(PantryUse).count() == 0
     finally:
         db.close()
+
+
+def test_editing_saved_meal_keeps_label_values(client, setup_database):
+    body = {"profile_id": "persona_a", "date": "2026-02-24", "meal_type": "cena", "name": "Fiocchi Milk Pro",
+            "register_consumption": False,
+            "ingredients": [{"name": "fiocchi di latte", "food_group": "formaggi", "grams": 210}]}
+    rid = client.post("/consumed-entries/mensa", json=body).json()["recipe_id"]
+    upd = {"name": "Fiocchi Milk Pro", "ingredients": [
+        {"name": "Fiocchi di Latte Milk Pro", "food_group": "formaggi", "grams": 210,
+         "per_100g": {"kcal": 67.1, "protein_g": 11.9, "carbs_g": 2.8, "fat_g": 0.9}}]}
+    assert client.put(f"/consumed-entries/mensa/{rid}", json=upd).status_code == 200
+    r = client.post("/simulate/meal?profile_id=persona_a&meal_type=cena&target_date=2026-02-24",
+                    json={"candidate_id": rid})
+    assert r.status_code == 200, r.text
+    assert r.json()["meal"]["kcal"] == 141 and r.json()["meal"]["protein_g"] == 25
