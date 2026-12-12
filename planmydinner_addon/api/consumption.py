@@ -13,7 +13,7 @@ from pydantic import BaseModel as _BaseModel
 _LOGGER = logging.getLogger(__name__) # Added logger setup
 
 from .. import schemas
-from ..database import get_db, ConsumedEntry, Recipe, CandidateRecipe, consume_ingredients_from_pantry
+from ..database import get_db, ConsumedEntry, Recipe, CandidateRecipe, PantryItem, consume_ingredients_from_pantry
 from ..nutrition import compute_recipe_nutrition
 from ..planner import photo_meal_data, photo_meal_plan_eligible
 
@@ -311,6 +311,7 @@ class PhotoIngredient(_BaseModel):
     # il pasto viene mangiato); oppure scansionato al volo dal codice a barre
     pantry_id: Optional[str] = None
     per_100g: Optional[dict] = None
+    matched_from: Optional[str] = None   # nome stimato dall'AI prima dell'abbinamento alla dispensa
 
 
 class MensaMealSave(_BaseModel):
@@ -367,11 +368,17 @@ def _apply_mensa_to_plan(db: Session, profile_id: str, meal_date: str, meal_type
         return False
     plan = ensure_plan_for_date(db, profile_id, target)
     updated = copy.deepcopy(plan.daily_plans)
-    changed = _set_day_slot(updated, meal_date, meal_type, {
+    item = {
         "item_name": f"🍱 {name}", "food_group": "mensa", "quantity": 1,
         "unit": "recipe", "is_estimated_unit": False, "alternatives": [],
         "recipe_id": recipe_id,
-    })
+    }
+    prev = _slot_item(updated, meal_date, meal_type)
+    if prev is not None:
+        # la ricetta del piano che il pasto sostituisce, per poterla rimettere se
+        # si annulla la registrazione (se lo slot era già un pasto registrato, la sua)
+        item["previous"] = prev.get("previous") if prev.get("food_group") == "mensa" else prev
+    changed = _set_day_slot(updated, meal_date, meal_type, item)
     if changed:
         plan.daily_plans = updated
         db.add(plan)
@@ -379,8 +386,35 @@ def _apply_mensa_to_plan(db: Session, profile_id: str, meal_date: str, meal_type
     return changed
 
 
+def _slot_item(daily_plans: list, iso: str, meal_type: str) -> Optional[dict]:
+    for day in daily_plans or []:
+        if day.get("date") == iso:
+            for m in day.get("meals", []):
+                if m.get("meal_type") == meal_type and m.get("items"):
+                    return copy.deepcopy(m["items"][0])
+    return None
+
+
+def _clear_main_slot_entries(db: Session, profile_id: str, meal_date: str, meal_type: str) -> int:
+    """Toglie le registrazioni di pranzo/cena di quel giorno (non gli extra): un
+    pasto nuovo sullo stesso slot è una correzione, non un secondo pasto. La
+    dispensa la rimette a posto la sincronizzazione (routine.sync_routine_pantry)."""
+    if meal_type not in ("pranzo", "cena"):
+        return 0
+    rows = db.query(ConsumedEntry).filter(
+        ConsumedEntry.profile_id == profile_id,
+        ConsumedEntry.date == meal_date,
+        ConsumedEntry.meal_type == meal_type,
+        ConsumedEntry.type != "extra",
+    ).all()
+    for e in rows:
+        db.delete(e)
+    return len(rows)
+
+
 def _register_mensa_consumption(db: Session, cand: CandidateRecipe, data: dict,
                                 profile_id: str, meal_date: str, meal_type: str) -> ConsumedEntry:
+    _clear_main_slot_entries(db, profile_id, meal_date, meal_type)
     ingredients = [
         {"name": ing.get("name"), "qty": (ing.get("quantities") or {}).get(profile_id, {}).get("qty", 0), "unit": "g"}
         for ing in data.get("content", []) if isinstance(ing, dict)
@@ -404,8 +438,73 @@ def _register_mensa_consumption(db: Session, cand: CandidateRecipe, data: dict,
     return entry
 
 
+def match_pantry(ingredients: List[PhotoIngredient], products: list) -> List[PhotoIngredient]:
+    """Gli ingredienti stimati dall'AI che sono un prodotto della dispensa con i
+    valori dell'etichetta ("fiocchi di latte" → "Fiocchi di latte Milk Pro")
+    prendono quei valori e il suo id (così poi si scala). Restano i grammi
+    stimati; il nome diventa quello del prodotto, l'originale in `matched_from`.
+    Se più prodotti vanno bene vince quello col nome più simile, poi chi scade prima.
+    Funzione pura: `products` come pantry_products di simulate."""
+    from .. import pantry_use
+    labelled = [p for p in products if p.get("label") and p.get("per_100g")]
+    out = []
+    for ing in ingredients:
+        if ing.pantry_id or ing.per_100g or not labelled:
+            out.append(ing)
+            continue
+        _, words = pantry_use.food_words(ing.name)
+        best = None
+        for p in labelled:
+            # più severo di same_food: il cibo principale del PRODOTTO deve stare nel
+            # nome stimato ("latte" non è "Fiocchi di latte", "fiocchi di latte" sì)
+            head, p_words = pantry_use.food_words(p["name"])
+            if not head or head not in words:
+                continue
+            score = (len(words & p_words), -_days(p.get("expires")))
+            if best is None or score > best[0]:
+                best = (score, p)
+        if best is None:
+            out.append(ing)
+            continue
+        p = best[1]
+        out.append(ing.model_copy(update={
+            "name": p["name"], "pantry_id": p["pantry_id"], "per_100g": dict(p["per_100g"]),
+            "matched_from": ing.name,
+            "food_group": ing.food_group,
+        }))
+    return out
+
+
+def _days(iso: Optional[str]) -> int:
+    """Giorni da oggi alla scadenza (molto lontano se non c'è)."""
+    try:
+        return (date.fromisoformat(str(iso)[:10]) - date.today()).days
+    except (TypeError, ValueError):
+        return 10_000
+
+
+def _pantry_products(db: Session) -> list:
+    from .simulate import pantry_products
+    try:
+        return pantry_products(db.query(PantryItem).all())
+    except Exception:
+        _LOGGER.exception("Lettura dispensa fallita")
+        return []
+
+
+def _proposal(result: dict, profile_id: str, db: Session, gw) -> dict:
+    ingredients = match_pantry([PhotoIngredient(**ing) for ing in result["ingredients"]], _pantry_products(db))
+    nutrition = None
+    try:
+        nutrition = compute_recipe_nutrition(_mensa_content(ingredients, profile_id), profile_id, llm_gateway=gw)
+    except Exception:
+        _LOGGER.exception("Nutrition estimate failed for analyzed meal")
+    return {"name": result["name"], "ingredients": [i.model_dump() for i in ingredients], "nutrition": nutrition}
+
+
 @router.post("/photo/analyze")
-async def analyze_meal_photo(request: Request, profile_id: str, file: UploadFile = File(...)):
+async def analyze_meal_photo(request: Request, profile_id: str, file: UploadFile = File(...),
+                             db: Session = Depends(get_db)):
     """
     Analizza la foto di un pasto con il modello vision e restituisce la proposta
     strutturata (nome + ingredienti con grammi stimati + kcal/macro).
@@ -425,13 +524,7 @@ async def analyze_meal_photo(request: Request, profile_id: str, file: UploadFile
     if not result:
         raise HTTPException(status_code=422, detail="Impossibile riconoscere un pasto nella foto.")
 
-    ingredients = [PhotoIngredient(**ing) for ing in result["ingredients"]]
-    nutrition = None
-    try:
-        nutrition = compute_recipe_nutrition(_mensa_content(ingredients, profile_id), profile_id, llm_gateway=gw)
-    except Exception:
-        _LOGGER.exception("Nutrition estimate failed for photo meal")
-    return {"name": result["name"], "ingredients": [i.model_dump() for i in ingredients], "nutrition": nutrition}
+    return _proposal(result, profile_id, db, gw)
 
 
 class TextAnalyzeBody(_BaseModel):
@@ -439,7 +532,8 @@ class TextAnalyzeBody(_BaseModel):
 
 
 @router.post("/text/analyze")
-def analyze_meal_text(body: TextAnalyzeBody, request: Request, profile_id: str):
+def analyze_meal_text(body: TextAnalyzeBody, request: Request, profile_id: str,
+                      db: Session = Depends(get_db)):
     """
     Spacchetta la descrizione libera di un pasto (es. "tramezzini tonno e maionese,
     insalata a parte") in ingredienti con grammi stimati + kcal/macro.
@@ -456,13 +550,7 @@ def analyze_meal_text(body: TextAnalyzeBody, request: Request, profile_id: str):
     if not result:
         raise HTTPException(status_code=422, detail="Impossibile riconoscere un pasto nella descrizione.")
 
-    ingredients = [PhotoIngredient(**ing) for ing in result["ingredients"]]
-    nutrition = None
-    try:
-        nutrition = compute_recipe_nutrition(_mensa_content(ingredients, profile_id), profile_id, llm_gateway=gw)
-    except Exception:
-        _LOGGER.exception("Nutrition estimate failed for text meal")
-    return {"name": result["name"], "ingredients": [i.model_dump() for i in ingredients], "nutrition": nutrition}
+    return _proposal(result, profile_id, db, gw)
 
 
 @router.get("/mensa")
@@ -628,6 +716,70 @@ def delete_mensa_meal(candidate_id: str, db: Session = Depends(get_db)):
     db.delete(cand)
     db.commit()
     return {"deleted": candidate_id}
+
+
+class NutritionPreviewBody(_BaseModel):
+    profile_id: str
+    ingredients: List[PhotoIngredient]
+
+
+@router.post("/nutrition-preview")
+def nutrition_preview(body: NutritionPreviewBody, request: Request):
+    """kcal/macro di un pasto mentre lo si corregge (grammi cambiati, righe
+    aggiunte dal codice a barre): stesso calcolo del salvataggio, niente salvato."""
+    gw = getattr(request.app.state, "llm_gateway", None)
+    return compute_recipe_nutrition(_mensa_content(body.ingredients, body.profile_id), body.profile_id,
+                                    llm_gateway=gw)
+
+
+@router.get("/product/{code}")
+def product_for_meal(code: str, db: Session = Depends(get_db)):
+    """Un prodotto dal codice a barre da aggiungere a un pasto: se è in dispensa
+    (stesso codice) quella riga, così poi si scala; altrimenti Open Food Facts."""
+    code = (code or "").strip()
+    for p in _pantry_products(db):
+        if p.get("barcode") and p["barcode"] == code and p.get("per_100g"):
+            return {"found": True, "name": p["name"], "pantry_id": p["pantry_id"], "per_100g": p["per_100g"],
+                    "grams": p.get("pack_g"), "in_pantry": True, "barcode": code}
+    from .routine import _product_from_barcode
+    prod = _product_from_barcode(code)
+    if not prod or not prod.get("nutrition"):
+        return {"found": False, "barcode": code}
+    return {"found": True, "name": prod["name"], "pantry_id": None, "per_100g": prod["nutrition"],
+            "grams": prod.get("grams"), "in_pantry": False, "barcode": code}
+
+
+@router.delete("/slot")
+def undo_main_meal(profile_id: str, meal_date: str, meal_type: str, db: Session = Depends(get_db)):
+    """Annulla la registrazione di un pranzo/cena: via le registrazioni (non gli
+    extra), il piano torna alla ricetta di prima se il pasto l'aveva sostituita, e
+    i prodotti della dispensa usati tornano al loro posto."""
+    if meal_type not in ("pranzo", "cena"):
+        raise HTTPException(status_code=422, detail="Solo pranzo o cena.")
+    removed = _clear_main_slot_entries(db, profile_id, meal_date, meal_type)
+    restored = False
+    from .planner import _find_plan_covering_date, _set_day_slot
+    try:
+        plan = _find_plan_covering_date(db, profile_id, date.fromisoformat(meal_date))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Data non valida.")
+    if plan:
+        updated = copy.deepcopy(plan.daily_plans)
+        cur = _slot_item(updated, meal_date, meal_type)
+        if cur and cur.get("food_group") == "mensa":
+            _set_day_slot(updated, meal_date, meal_type, cur.get("previous"))
+            plan.daily_plans = updated
+            db.add(plan)
+            restored = bool(cur.get("previous"))
+    db.commit()
+    try:
+        from .routine import sync_routine_pantry
+        sync_routine_pantry(db, profile_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        _LOGGER.exception("Allineamento dispensa dopo annullamento fallito")
+    return {"removed": removed, "plan_restored": restored}
 
 
 @router.get("/", response_model=List[schemas.ConsumedEntry])

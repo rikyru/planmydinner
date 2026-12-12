@@ -1,7 +1,8 @@
 import { defineComponent } from 'vue';
-import MensaModal from './mensa.js?v=6';
+import MensaModal from './mensa.js?v=7';
 import RoutineEditor from './routine-editor.js?v=2';
 import { macroLine } from './meal-nutrition.js?v=4';
+import { localISO } from './dates.js';
 
 /**
  * Strip "Colazione & spuntini" (vista Oggi): pasti fissi con logica opt-out.
@@ -69,6 +70,9 @@ const RoutineStrip = defineComponent({
                 <div v-for="x in extras" :key="x.id" class="routine-row" style="margin-top:6px;">
                     <span>🍪</span>
                     <span class="routine-row__name" :title="x.description || ''">{{ x.name }}<span v-if="x.nutrition" class="routine-row__macros">{{ macroLine(x.nutrition) }}</span></span>
+                    <button v-if="(x.nutrition?.kcal || 0) >= 400" @click="extraToMeal(x)" class="btn-sm btn-secondary"
+                            :title="'Con ~' + Math.round(x.nutrition.kcal) + ' kcal sembra un pasto: spostalo lì'">
+                        ↪ Era {{ mealGuess === 'pranzo' ? 'il pranzo' : 'la cena' }}?</button>
                     <button @click="deleteExtra(x.id)" class="btn-sm btn-danger" title="Rimuovi">×</button>
                 </div>
                 <div v-if="showExtraForm" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;padding:8px;">
@@ -175,6 +179,11 @@ const RoutineStrip = defineComponent({
         };
     },
     computed: {
+        mealGuess() {
+            // pranzo fino alle 16 di oggi; per i giorni passati la cena (la più frequente)
+            const isToday = this.mealDate === localISO();
+            return isToday && new Date().getHours() < 16 ? 'pranzo' : 'cena';
+        },
         definedSlots() { return this.slots.filter(s => s.defined); },
         // anche gli slot senza pasto fisso, se oggi c'è qualcosa registrato (es. merenda da foto)
         shownSlots() { return this.slots.filter(s => s.defined || s.today === 'logged'); },
@@ -226,6 +235,21 @@ const RoutineStrip = defineComponent({
                 this.extras = [];
             }
         },
+        async extraToMeal(x) {
+            const mt = this.mealGuess;
+            const label = mt === 'pranzo' ? 'il pranzo' : 'la cena';
+            if (!confirm(`Spostare «${x.name}» da extra a ${label} di oggi? Se c'era già un pasto registrato lo sostituisce.`)) return;
+            try {
+                const params = new URLSearchParams({ meal_type: mt });
+                const resp = await window.apiFetch(`/routine/extra/${encodeURIComponent(x.id)}/to-meal?` + params, { method: 'POST' });
+                if (!resp.ok) throw new Error(await resp.text());
+                await this.fetchExtras();
+                this.$emit('changed', { mealMoved: mt });
+                this.toast.add(`«${x.name}» ora è ${label}.`, 'success');
+            } catch (e) {
+                this.toast.add('Errore: ' + e.message, 'error');
+            }
+        },
         async submitExtra() {
             const ingredients = this.extraForm.ingredients
                 .filter(i => (i.name || '').trim() && i.grams > 0)
@@ -245,9 +269,14 @@ const RoutineStrip = defineComponent({
                 this.showExtraForm = false;
                 this.extraForm = { name: '', description: '', ingredients: [{ name: '', food_group: 'altro', grams: 50 }] };
                 this.extraEstimate = null;
+                const saved = await resp.json().catch(() => ({}));
                 await this.fetchExtras();
                 this.$emit('changed');
-                this.toast.add('Merenda extra aggiunta!', 'success');
+                if ((saved.nutrition?.kcal || 0) >= 400) {
+                    this.toast.add(`Merenda extra aggiunta (~${Math.round(saved.nutrition.kcal)} kcal): se era un pasto, usa «↪ Era ${this.mealGuess === 'pranzo' ? 'il pranzo' : 'la cena'}?».`, 'info');
+                } else {
+                    this.toast.add('Merenda extra aggiunta!', 'success');
+                }
             } catch (e) {
                 this.toast.add('Errore: ' + e.message, 'error');
             }

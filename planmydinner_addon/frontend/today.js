@@ -1,8 +1,8 @@
 import { defineComponent } from 'vue';
 import { localISO } from './dates.js';
-import MensaModal from './mensa.js?v=6';
+import MensaModal from './mensa.js?v=7';
 import SimulateModal from './simulate.js?v=6';
-import RoutineStrip from './routine.js?v=15';
+import RoutineStrip from './routine.js?v=16';
 import MealNutrition, { portionFactor } from './meal-nutrition.js?v=4';
 
 const TodayView = defineComponent({
@@ -92,7 +92,7 @@ const TodayView = defineComponent({
 
             <!-- Pasti fissi: colazione & spuntini (opt-out) -->
             <routine-strip v-if="profileA" ref="routineStrip" :profile-id="profileA.id" :meal-date="today"
-                           @changed="loadAdherence" />
+                           @changed="onRoutineChanged" />
 
             <div v-if="loading" class="loading">Caricamento...</div>
             <div v-if="error" class="error">{{ error }}</div>
@@ -235,7 +235,12 @@ const TodayView = defineComponent({
                             <!-- Primary: Ho mangiato / gia' registrato -->
                             <div v-if="isLogged(meal.meal_type)" class="meal-logged-badge">
                                 ✓ Pasto registrato
-                                <button @click="markConsumed(meal.meal_type)" class="btn-sm btn-secondary" style="margin-left:auto;">↺ registra di nuovo</button>
+                                <span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+                                    <button @click="openMensaModal(meal.meal_type)" class="btn-sm btn-secondary"
+                                            title="Registra un altro pasto al posto di questo">✎ Correggi</button>
+                                    <button @click="undoLogged(meal.meal_type)" class="btn-sm btn-secondary"
+                                            :disabled="undoing === meal.meal_type">✕ Annulla</button>
+                                </span>
                             </div>
                             <button v-else-if="meal.items?.[0]?.recipe_id"
                                     @click="markConsumed(meal.meal_type)" class="btn-consumed btn-action-primary">✓ Ho mangiato</button>
@@ -442,6 +447,7 @@ const TodayView = defineComponent({
             markingDay: false,
             // Mensa / foto pasto
             showMensaModal: false,
+            undoing: null,
             simulateMealType: null,
             mensaMealType: null,
             // Custom meal
@@ -991,6 +997,31 @@ const TodayView = defineComponent({
             // il backend ha sostituito lo slot del piano col pasto mensa: ricarica
             await this.loadWeeklyPlan();
             await this.loadAdherence();
+            if (this.$refs.routineStrip?.load) await this.$refs.routineStrip.load();   // dispensa scalata
+        },
+        async onRoutineChanged(ev) {
+            // un extra spostato a pranzo/cena cambia anche il piano
+            if (ev?.mealMoved) await this.loadWeeklyPlan();
+            await this.loadAdherence();
+        },
+        async undoLogged(mealType) {
+            const label = mealType === 'pranzo' ? 'il pranzo' : 'la cena';
+            if (!confirm(`Annullare la registrazione del${mealType === 'pranzo' ? ' pranzo' : 'la cena'}? `
+                         + 'I prodotti della dispensa usati tornano al loro posto.')) return;
+            this.undoing = mealType;
+            try {
+                const params = new URLSearchParams({ profile_id: this.profileA.id, meal_date: this.today, meal_type: mealType });
+                const resp = await window.apiFetch('/consumed-entries/slot?' + params, { method: 'DELETE' });
+                if (!resp.ok) throw new Error(await resp.text());
+                const r = await resp.json();
+                await this.onMensaSaved();
+                this.toast.add(r.plan_restored ? `Registrazione annullata: ${label} torna quella del piano.`
+                                               : 'Registrazione annullata.', 'success');
+            } catch (e) {
+                this.toast.add('Errore: ' + e.message, 'error');
+            } finally {
+                this.undoing = null;
+            }
         },
 
         // --- Custom meal ---

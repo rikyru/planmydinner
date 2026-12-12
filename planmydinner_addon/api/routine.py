@@ -213,16 +213,21 @@ def _pantry_rows(db: Session, recipe_id: Optional[str]) -> list:
 
 
 def _sync_main_meals_pantry(db: Session, profile_id: str, start: date, today: date, logs) -> None:
-    """Pranzo/cena composti con prodotti della dispensa: si scalano quando il
-    pasto è segnato mangiato, e tornano in dispensa se la registrazione sparisce
-    o cambia pasto. Il log ha slot "cena:<id pasto>"."""
+    """Pasti composti con prodotti della dispensa (pranzo/cena, o colazione e
+    spuntini diversi dal solito): si scalano quando il pasto è segnato mangiato,
+    e tornano in dispensa se la registrazione sparisce o cambia pasto. Il log ha
+    slot "cena:<id pasto>"."""
     done = {(u.date, u.slot): u for u in logs if ":" in (u.slot or "")}
+    # anche colazione/spuntini registrati "diversi dal solito" con prodotti della
+    # dispensa; il pasto fisso dello slot lo scala già sync_routine_pantry
+    fixed = {slot: (m or {}).get("id") for slot, m in get_routine_meals(db, profile_id).items()}
     d = start
     while d <= today:
         iso = d.isoformat()
-        for mt in ("pranzo", "cena"):
+        for mt in ("pranzo", "cena", *SLOTS):
             eaten = {e.consumed_recipe_id for e in _day_entries(db, profile_id, iso, mt)
-                     if e.type != "skipped" and e.consumed_recipe_id}
+                     if e.type != "skipped" and e.consumed_recipe_id
+                     and e.consumed_recipe_id != fixed.get(mt)}
             wanted = {f"{mt}:{rid}" for rid in eaten if _pantry_rows(db, rid)}
             for (ud, slot), use in done.items():
                 if ud == iso and slot.startswith(mt + ":") and slot not in wanted:
@@ -560,6 +565,47 @@ def delete_extra_snack(entry_id: str, db: Session = Depends(get_db)):
     db.delete(e)
     db.commit()
     return {"deleted": entry_id}
+
+
+MEAL_LIKE_KCAL = 400   # un extra così è probabilmente un pasto (la pizza segnata come merenda)
+
+
+@router.post("/extra/{entry_id}/to-meal")
+def extra_to_meal(entry_id: str, meal_type: str, db: Session = Depends(get_db)):
+    """Un extra che in realtà era il pranzo o la cena: diventa quel pasto
+    (registrato e nel piano, come un pasto da foto) e sparisce dagli extra. Se
+    era già registrato un pasto lì, questo lo sostituisce. I prodotti della
+    dispensa restano scalati una volta sola."""
+    from .consumption import PhotoIngredient, MensaMealSave, save_mensa_meal
+    if meal_type not in ("pranzo", "cena"):
+        raise HTTPException(status_code=422, detail="Solo pranzo o cena.")
+    e = db.query(ConsumedEntry).filter(
+        ConsumedEntry.id == entry_id, ConsumedEntry.type == EXTRA_TYPE).first()
+    if not e:
+        raise HTTPException(status_code=404, detail="Merenda extra non trovata.")
+    od = e.override_details or {}
+    ings = []
+    for i in od.get("ingredients") or []:
+        if (i.get("qty") or 0) <= 0:
+            continue
+        ings.append(PhotoIngredient(name=i.get("name") or "?", food_group=i.get("food_group") or "altro",
+                                    grams=float(i["qty"]), pantry_id=i.get("pantry_id"),
+                                    per_100g=i.get("per_100g")))
+        # lo scalo dalla dispensa lo rifà la registrazione del pasto (righe con pantry_id)
+        pantry_use.give_back(db, i.get("pantry_used"))
+    if not ings:
+        raise HTTPException(status_code=422, detail="L'extra non ha ingredienti.")
+    name = od.get("free_text_name") or "Pasto"
+    db.delete(e)
+    db.commit()
+    res = save_mensa_meal(MensaMealSave(profile_id=e.profile_id, date=e.date, meal_type=meal_type,
+                                        name=name, ingredients=ings, plan_eligible=False), db)
+    try:
+        sync_routine_pantry(db, e.profile_id)
+    except Exception:
+        db.rollback()
+        _LOGGER.exception("Allineamento dispensa dopo extra -> pasto fallito")
+    return {**res, "meal_type": meal_type, "name": name}
 
 
 @router.post("/{slot}/log")

@@ -116,6 +116,9 @@ class PlannedItem(BaseModel):
     # fattore sui grammi della ricetta}. La ricetta base resta intatta.
     portions: Optional[Dict[str, float]] = None
     adapt_note: Optional[List[str]] = None   # es. ["quota 812 kcal", "Pasta 100 → 85 g"]
+    # pasto registrato (mensa/foto) che ha preso il posto di questa ricetta: la ricetta
+    # di prima, rimessa se si annulla la registrazione
+    previous: Optional[Dict[str, Any]] = None
 
 PlannedItem.model_rebuild()
 

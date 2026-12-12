@@ -410,7 +410,9 @@ _NO_COOK_RE = re.compile(
     r"\b(fiocchi di latte|yogurt|skyr|kefir|ricott\w*|mozzarell\w*|burrata|stracchino|quark|"
     r"bresaola|prosciutto( crudo| cotto)?|speck|fesa di tacchino|tonno (in scatola|al naturale)|"
     r"frutta|mel[ae]|banan[ae]|per[ae]|arance?|arancia|kiwi|pane|crackers?|gallette|"
-    r"fette biscottate|latte)\b")
+    r"fette biscottate|latte|"
+    # piatti pronti, della pizzeria o del bar: la stima li conta già conditi
+    r"pizz[ae]|focacci\w*|piadin\w*|panin[oi]|tramezzin[oi]|toast|sushi|kebab)\b")
 # Valori da etichetta (prodotto della dispensa o da codice a barre): il prodotto
 # è già quello che è (pizza surgelata, piatto pronto), non ci si aggiunge olio.
 _LABEL_SOURCES = ("pantry", "barcode", "etichetta")
