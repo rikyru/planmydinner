@@ -651,10 +651,15 @@ def pantry_products(items, lookup=lookup_nutrition_table) -> List[Dict[str, Any]
             g["barcode"] = p.barcode or g["barcode"]
     out = []
     for g in groups.values():
-        u = g["unit"]
-        mult = 1000.0 if u in ("kg", "l") else 1.0 if u in ("g", "ml") else None
-        g["available_g"] = round(g["available"] * mult) if mult else None
-        g["pack_g"] = round(g["pack"] * mult) if mult else None
+        # a pezzi (uova, mozzarelle): col peso tipico di un pezzo; il "pacco" è un pezzo
+        avail = pantry_use.to_grams(g["available"], g["unit"], g["name"])
+        g["available_g"] = round(avail) if avail is not None else None
+        if g["unit"] in ("g", "ml", "kg", "l"):
+            g["pack_g"] = round(pantry_use.to_grams(g["pack"], g["unit"]))
+        else:
+            piece = pantry_use.piece_grams(g["name"])
+            g["pack_g"] = round(piece) if piece else None
+            g["piece_g"] = g["pack_g"]
         if g["per_100g"] is None:
             t = lookup(_clean_name(g["name"]))
             if t:
@@ -670,7 +675,10 @@ def _portions(prod: Dict[str, Any]) -> List[tuple]:
     pack, avail = prod.get("pack_g"), prod.get("available_g")
     if not pack or not avail:
         return []
-    if pack <= MAX_PORTION_G:
+    if prod.get("piece_g"):
+        # a pezzi (uova, mozzarelle): 1, 2 o 3 pezzi, non mezzo uovo
+        opts = [(f"{n}×", n * pack) for n in (1, 2, 3) if n * pack <= MAX_PORTION_G]
+    elif pack <= MAX_PORTION_G:
         opts = [("½", pack / 2), ("", float(pack))]
     else:
         opts = [("", float(g)) for g in BIG_PACK_PORTIONS]
@@ -690,6 +698,9 @@ def _portion_name(lbl: str, prod: Dict[str, Any], grams: float) -> str:
     name = _clean_name(prod["name"])
     if lbl == "½":
         return f"½ {name}"
+    if lbl.endswith("×"):
+        n = lbl[:-1]
+        return name if n == "1" else f"{n} × {name}"
     if prod.get("pack_g") and grams == prod["pack_g"]:
         return name
     return f"{name} ({round(grams)} g)"
@@ -702,7 +713,13 @@ def pantry_combos(products: List[Dict[str, Any]], room: Optional[float], protein
     cena. Funzione pura: ritorna {name, ingredients, nutrition, score}."""
     from itertools import combinations
     today = today or date.today()
-    foods = [p for p in products if p.get("per_100g") and _is_meal_food(p) and _portions(p)]
+    def expired(p):
+        try:
+            return bool(p.get("expires")) and date.fromisoformat(p["expires"]) < today
+        except ValueError:
+            return False
+    # già scaduto: non lo si propone (probabilmente è già stato buttato o mangiato)
+    foods = [p for p in products if p.get("per_100g") and _is_meal_food(p) and _portions(p) and not expired(p)]
     choices = []   # (prodotto, etichetta, grammi)
     for p in foods:
         for lbl, g in _portions(p):
@@ -724,7 +741,7 @@ def pantry_combos(products: List[Dict[str, Any]], room: Optional[float], protein
                 days = (date.fromisoformat(p["expires"]) - today).days if p.get("expires") else None
             except ValueError:
                 days = None
-            if days is not None and days <= 3:
+            if days is not None and 0 <= days <= 3:
                 s -= 50.0
         return n, s
 
@@ -776,6 +793,7 @@ def pantry_options(request: Request, profile_id: str, meal_type: str = "cena",
             "products": [{"pantry_id": p["pantry_id"], "name": p["name"], "short_name": _clean_name(p["name"]),
                           "category": p["category"], "unit": p["unit"], "available": p["available"],
                           "available_g": p["available_g"], "pack_g": p["pack_g"], "label": p["label"],
+                          "piece_g": p.get("piece_g"),
                           "per_100g": p["per_100g"], "expires": p["expires"], "barcode": p["barcode"],
                           "food_group": "verdura" if _is_veg(p) else _food_group(p["name"])} for p in products],
             "options": options}

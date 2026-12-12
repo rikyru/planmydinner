@@ -83,14 +83,60 @@ def same_food(ingredient_name: str, pantry_name: str) -> bool:
     return h1 in p2 or h2 in p1
 
 
-def _amount(grams: float, unit: str) -> float:
+# --- Prodotti "a pezzi" ------------------------------------------------------
+# Uova, mozzarelle, vasetti arrivano spesso in "pz" (scontrino, AI): senza un
+# peso non entrano nelle proposte "Dalla dispensa" e un pasto da 2 uova ne
+# toglieva sempre 1. Peso tipico della parte che si mangia, per pezzo.
+_PIECE_GRAMS = [
+    (r"uov[ao]", 55),
+    (r"mozzarell\w*|burrat\w*", 125),
+    (r"yogurt|skyr", 125),
+    (r"banan[ae]", 120),
+    (r"mel[ae]|per[ae]", 150),
+    (r"arance?|arancia", 180),
+    (r"mandarin[oi]|clementin[ae]", 70),
+    (r"kiwi", 80),
+    (r"avocado", 150),
+]
+_PIECE_RES = [(re.compile(r"(?:" + pat + r")"), g) for pat, g in _PIECE_GRAMS]
+
+
+def piece_grams(name: str) -> Optional[float]:
+    """Grammi tipici di un pezzo del prodotto, o None se non si sa.
+    Conta il cibo, non il gusto: 'Uova biologiche', 'Delta yogurt greco' sì;
+    'Cioccolato allo yogurt' no (dopo 'allo' è un gusto)."""
+    words = re.findall(r"[^\W\d_]+", (name or "").split("·")[0].lower())
+    for w in words:
+        if w in _FLAVOR:
+            break
+        for rx, g in _PIECE_RES:
+            if rx.fullmatch(w):
+                return float(g)
+    return None
+
+
+def to_grams(qty: float, unit: str, name: str = "") -> Optional[float]:
+    """Quantità di una riga della dispensa in grammi (ml = g), None se non si sa."""
+    u = (unit or "").lower()
+    if u in ("g", "ml"):
+        return float(qty)
+    if u in ("kg", "l"):
+        return float(qty) * 1000.0
+    piece = piece_grams(name)
+    return float(qty) * piece if piece else None
+
+
+def _amount(grams: float, unit: str, name: str = "") -> float:
     """Quanto togliere da una riga della dispensa per `grams` mangiati."""
     u = (unit or "").lower()
     if u in ("g", "ml"):
         return grams
     if u in ("kg", "l"):
         return grams / 1000.0
-    return 1.0   # pz, confezioni: un pezzo per volta
+    piece = piece_grams(name)
+    if piece:
+        return round(grams / piece, 2)   # 110 g di uova = 2 uova
+    return 1.0   # pz di cui non si sa il peso: un pezzo per volta
 
 
 def take(db: Session, name: str, grams: float, pantry_id: Optional[str] = None) -> List[dict]:
@@ -106,10 +152,13 @@ def take(db: Session, name: str, grams: float, pantry_id: Optional[str] = None) 
             if norm_name(p.name) == key and (p.quantity or 0) > 0]
     if not rows:
         return []
-    unit = (rows[0].unit or "").lower()
+    # se lo stesso prodotto c'è sia a peso sia a pezzi si scala dalle righe a peso
+    # (come nelle proposte "Dalla dispensa")
+    weighed = [p for p in rows if (p.unit or "").lower() in ("g", "ml", "kg", "l")]
+    unit = ((weighed or rows)[0].unit or "").lower()
     rows = [p for p in rows if (p.unit or "").lower() == unit]
     rows.sort(key=lambda p: p.quantity or 0)
-    need = _amount(grams, unit)
+    need = _amount(grams, unit, rows[0].name)
     out = []
     for p in rows:
         if need <= 1e-9:

@@ -103,7 +103,7 @@ const SimulateModal = defineComponent({
                         <div class="sim-pantry-list">
                             <div v-for="p in pantryShown" :key="p.pantry_id" class="sim-pantry-row">
                                 <span class="sim-pantry-name" :title="p.name">{{ p.label ? '📦 ' : '' }}{{ p.short_name }}
-                                    <small class="sim-hint">{{ p.available_g ? p.available_g + ' g' : p.available + ' ' + p.unit }}<template v-if="p.pack_g && p.pack_g !== p.available_g"> (conf. {{ p.pack_g }} g)</template><template v-if="p.per_100g"> · {{ Math.round(p.per_100g.kcal) }} kcal/100 g</template></small>
+                                    <small class="sim-hint"><template v-if="p.piece_g">{{ p.available }} pz (~{{ p.available_g }} g)</template><template v-else>{{ p.available_g ? p.available_g + ' g' : p.available + ' ' + p.unit }}<template v-if="p.pack_g && p.pack_g !== p.available_g"> (conf. {{ p.pack_g }} g)</template></template><template v-if="p.per_100g"> · {{ Math.round(p.per_100g.kcal) }} kcal/100 g</template></small>
                                 </span>
                                 <span class="sim-pantry-btns">
                                     <template v-if="p.pack_g">
@@ -236,6 +236,10 @@ const SimulateModal = defineComponent({
         },
         plateName() {
             return this.plate.filter(i => i.grams > 0).map(i => {
+                if (i.piece_g) {
+                    const n = i.grams / i.piece_g;
+                    if (Math.abs(n - Math.round(n)) < 0.01) return (Math.round(n) === 1 ? '' : Math.round(n) + ' × ') + i.short;
+                }
                 if (i.pack_g && Math.abs(i.grams - i.pack_g / 2) < 1) return '½ ' + i.short;
                 if (i.pack_g && Math.abs(i.grams - i.pack_g / 4) < 1) return '¼ ' + i.short;
                 if (i.pack_g && Math.abs(i.grams - i.pack_g) < 1) return i.short;
@@ -336,6 +340,11 @@ const SimulateModal = defineComponent({
             if (r) this.pantryRes = r;
         },
         fractions(p) {
+            if (p.piece_g) {
+                // a pezzi (uova, mozzarelle): 1, 2, 3 pezzi
+                return [1, 2, 3].map(n => ({ label: n + ' pz', grams: n * p.piece_g }))
+                    .filter(f => f.grams <= p.available_g + 0.5);
+            }
             const out = [];
             if (p.pack_g >= 200) out.push({ label: '¼', grams: Math.round(p.pack_g / 4) });
             out.push({ label: '½', grams: Math.round(p.pack_g / 2) });
@@ -346,6 +355,7 @@ const SimulateModal = defineComponent({
             const it = this.plate.find(i => (p.pantry_id && i.pantry_id === p.pantry_id) || i.name === p.name);
             if (it) { it.grams = grams; return; }
             this.plate.push({ name: p.name, short: p.short_name || p.name, grams, pack_g: p.pack_g || null,
+                              piece_g: p.piece_g || null,
                               pantry_id: p.label ? p.pantry_id : null, per_100g: p.per_100g || null,
                               food_group: p.food_group || 'altro' });
         },
