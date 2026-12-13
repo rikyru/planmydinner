@@ -55,7 +55,7 @@ const MensaModal = defineComponent({
                 <div v-if="!proposal">
                     <div v-if="loading" class="loading">Caricamento catalogo...</div>
                     <template v-else>
-                        <div v-if="meals.length" style="margin-bottom:10px;">
+                        <div v-if="meals.length && !coursesOpen" style="margin-bottom:10px;">
                             <div style="font-size:13px;font-weight:600;margin-bottom:6px;">Salvati — tap per registrare:</div>
                             <div v-for="m in meals" :key="m.id" class="recipe-option" @click="consume(m)">
                                 <strong>{{ m.name }}</strong>
@@ -68,7 +68,7 @@ const MensaModal = defineComponent({
                                 <span>{{ m.ingredients.map(i => i.name).join(', ') }}</span>
                             </div>
                         </div>
-                        <div v-else style="font-size:13px;color:var(--text-3);margin-bottom:10px;">
+                        <div v-else-if="!coursesOpen" style="font-size:13px;color:var(--text-3);margin-bottom:10px;">
                             Nessun pasto salvato: fotografa il piatto (mensa, ristorante, casa...) per iniziare il catalogo.
                         </div>
                         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -92,17 +92,33 @@ const MensaModal = defineComponent({
                             </button>
                         </div>
                         <div v-else class="custom-form" style="margin-top:10px;">
-                            <div style="font-size:13px;font-weight:600;">🍽️ Pasto a portate — scrivi solo quelle che hai mangiato</div>
-                            <div v-for="c in courses" :key="c.key" style="margin-top:6px;">
+                            <div style="font-size:13px;font-weight:600;">🍽️ Pasto a portate — fotografa o scrivi solo quelle che hai mangiato</div>
+                            <p v-if="draftRestored" class="hint" style="margin:4px 0 0;">📝 Bozza ripresa: continua da dove eri rimasto.</p>
+                            <div v-for="c in courses" :key="c.key" style="margin-top:8px;">
                                 <label style="margin:0 0 2px;">{{ c.label }}</label>
-                                <input v-model="courseText[c.key]" :placeholder="c.hint" :disabled="analyzing">
+                                <div style="display:flex;gap:6px;">
+                                    <input v-model="courseText[c.key]" :disabled="analyzing" style="flex:1;"
+                                           :placeholder="(coursePhotos[c.key] || []).length ? 'altro, non in foto (facoltativo)' : c.hint">
+                                    <label class="btn-secondary" style="cursor:pointer;flex-shrink:0;"
+                                           :title="'Foto di ' + c.label">
+                                        {{ photoBusy[c.key] ? '🔎' : '📷' }}
+                                        <input type="file" accept="image/*" style="display:none"
+                                               :disabled="analyzing" @change="coursePhoto(c, $event)">
+                                    </label>
+                                </div>
+                                <div v-for="(ph, i) in (coursePhotos[c.key] || [])" :key="i" class="hint" style="margin:2px 0 0 4px;">
+                                    📷 {{ ph.ingredients.map(n => n.name + ' ' + Math.round(n.grams) + ' g').join(', ') }}<template v-if="ph.kcal"> · ~{{ ph.kcal }} kcal</template>
+                                    <a href="#" @click.prevent="removeCoursePhoto(c.key, i)" style="margin-left:6px;">✕</a>
+                                </div>
+                                <div v-if="photoBusy[c.key]" class="hint" style="margin:2px 0 0 4px;">🔎 Analizzo la foto…</div>
                             </div>
-                            <p class="hint" style="margin:6px 0 0;">Scrivi anche quanto («porzione piccola», «2 fette», «un bicchierino»): l'AI stima i grammi di ogni portata.</p>
-                            <div style="display:flex;gap:8px;margin-top:8px;">
-                                <button class="btn-primary" :disabled="analyzing || !coursesFilled" @click="analyzeCourses">
-                                    {{ analyzing ? '🔎 Stimo le portate…' : '✨ Analizza le portate' }}
+                            <p class="hint" style="margin:6px 0 0;">Fotografa ogni portata quando arriva (la bozza resta salvata anche se chiudi), oppure scrivila con quanto («porzione piccola», «un bicchierino»). Il testo accanto a una foto serve solo per ciò che nella foto non c'è.</p>
+                            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+                                <button class="btn-primary" :disabled="analyzing || photosBusy || !coursesFilled" @click="analyzeCourses">
+                                    {{ analyzing ? '🔎 Stimo le portate…' : '✨ Riepilogo e conferma' }}
                                 </button>
-                                <button class="btn-secondary" :disabled="analyzing" @click="coursesOpen = false">Annulla</button>
+                                <button class="btn-secondary" :disabled="analyzing" @click="coursesOpen = false">Chiudi</button>
+                                <button v-if="coursesFilled" class="btn-secondary" :disabled="analyzing" @click="clearDraft(true)">🗑 Svuota</button>
                             </div>
                         </div>
                         <p class="hint" style="margin:6px 0 0;">
@@ -215,10 +231,16 @@ const MensaModal = defineComponent({
             courses: COURSES,
             coursesOpen: false,
             courseText: {},
+            coursePhotos: {},     // portata -> [{ ingredients, kcal }] già analizzate
+            photoBusy: {},        // portata -> n foto in analisi
+            draftRestored: false,
             asFreeMeal: false,
         };
     },
     watch: {
+        // la bozza a portate resta sul telefono: si fotografa una portata alla volta
+        courseText: { deep: true, handler() { this.saveDraft(); } },
+        coursePhotos: { deep: true, handler() { this.saveDraft(); } },
         // grammi cambiati, righe tolte o aggiunte: la stima si aggiorna (con calma)
         'proposal.ingredients': {
             deep: true,
@@ -235,7 +257,14 @@ const MensaModal = defineComponent({
     },
     computed: {
         coursesFilled() {
-            return COURSES.some(c => (this.courseText[c.key] || '').trim().length >= 2);
+            return COURSES.some(c => (this.courseText[c.key] || '').trim().length >= 2
+                                     || (this.coursePhotos[c.key] || []).length);
+        },
+        photosBusy() {
+            return Object.values(this.photoBusy).some(n => n > 0);
+        },
+        draftKey() {
+            return `pmd-courses:${this.profileId}:${this.mealDate}:${this.mealType}`;
         },
         canBeFree() {
             return this.mealType === 'pranzo' || this.mealType === 'cena';
@@ -266,6 +295,7 @@ const MensaModal = defineComponent({
     },
     mounted() {
         this.loadCatalog();
+        this.loadDraft();
     },
     methods: {
         async loadCatalog() {
@@ -330,9 +360,64 @@ const MensaModal = defineComponent({
                 this.analyzing = false;
             }
         },
+        loadDraft() {
+            try {
+                const d = JSON.parse(localStorage.getItem(this.draftKey) || 'null');
+                if (!d) return;
+                this._skipDraftSave = true;
+                this.courseText = d.text || {};
+                this.coursePhotos = d.photos || {};
+                if (this.coursesFilled) { this.coursesOpen = true; this.draftRestored = true; }
+            } catch (_) { /* bozza illeggibile: si riparte */ }
+        },
+        saveDraft() {
+            if (this._skipDraftSave) { this._skipDraftSave = false; return; }
+            try {
+                if (this.coursesFilled) {
+                    localStorage.setItem(this.draftKey, JSON.stringify({ text: this.courseText, photos: this.coursePhotos }));
+                } else {
+                    localStorage.removeItem(this.draftKey);
+                }
+            } catch (_) { /* storage pieno o disattivato */ }
+        },
+        clearDraft(reset) {
+            try { localStorage.removeItem(this.draftKey); } catch (_) { /* niente */ }
+            if (reset) { this.courseText = {}; this.coursePhotos = {}; this.draftRestored = false; }
+        },
+        async coursePhoto(c, ev) {
+            const file = ev.target.files?.[0];
+            ev.target.value = '';
+            if (!file) return;
+            this.photoBusy = { ...this.photoBusy, [c.key]: (this.photoBusy[c.key] || 0) + 1 };
+            this.error = null;
+            try {
+                const prepared = await prepareImage(file);
+                const form = new FormData();
+                form.append('file', prepared, prepared.name || 'pasto.jpg');
+                const params = new URLSearchParams({ profile_id: this.profileId });
+                const resp = await window.apiFetch('/consumed-entries/photo/analyze?' + params, { method: 'POST', body: form });
+                if (!resp.ok) {
+                    const err = await resp.json().catch(() => ({}));
+                    throw new Error(err.detail || 'analisi fallita');
+                }
+                const r = await resp.json();
+                const photo = { ingredients: (r.ingredients || []).map(i => ({ ...i, course: c.key })),
+                                kcal: r.nutrition ? Math.round(r.nutrition.kcal) : null };
+                this.coursePhotos = { ...this.coursePhotos, [c.key]: [...(this.coursePhotos[c.key] || []), photo] };
+            } catch (e) {
+                this.toast.add(c.label + ': ' + e.message, 'error');
+            } finally {
+                this.photoBusy = { ...this.photoBusy, [c.key]: this.photoBusy[c.key] - 1 };
+            }
+        },
+        removeCoursePhoto(key, i) {
+            const list = [...(this.coursePhotos[key] || [])];
+            list.splice(i, 1);
+            this.coursePhotos = { ...this.coursePhotos, [key]: list };
+        },
         async analyzeCourses() {
             const filled = COURSES.filter(c => (this.courseText[c.key] || '').trim().length >= 2);
-            if (!filled.length) return;
+            if (!this.coursesFilled) return;
             this.analyzing = true;
             this.error = null;
             try {
@@ -350,10 +435,15 @@ const MensaModal = defineComponent({
                         throw new Error(c.label + ': ' + (err.detail || 'analisi fallita'));
                     }
                     const r = await resp.json();
-                    return (r.ingredients || []).map(i => ({ ...i, course: c.key }));
+                    return [c.key, (r.ingredients || []).map(i => ({ ...i, course: c.key }))];
                 }));
+                const fromText = Object.fromEntries(parts);
+                // nell'ordine delle portate: prima ciò che è in foto, poi il testo
+                const ingredients = COURSES.flatMap(c => [
+                    ...(this.coursePhotos[c.key] || []).flatMap(ph => ph.ingredients.map(i => ({ ...i }))),
+                    ...(fromText[c.key] || [])]);
                 const label = { pranzo: 'Pranzo', cena: 'Cena' }[this.mealType] || 'Pasto';
-                this.proposal = { name: label + ' a portate', ingredients: parts.flat(), nutrition: null };
+                this.proposal = { name: label + ' a portate', ingredients, nutrition: null };
                 // la stima (con i totali per portata) la fa il watcher
                 this.coursesOpen = false;
             } catch (e) {
@@ -482,6 +572,7 @@ const MensaModal = defineComponent({
                     });
                 }
                 if (!resp.ok) throw new Error(await resp.text());
+                this.clearDraft(false);
                 this.toast.add(this.asFreeMeal && this.canBeFree ? `🎉 "${body.name}" registrato come pasto libero`
                                                                  : `"${body.name}" salvato e registrato!`, 'success');
                 this.$emit('saved');
