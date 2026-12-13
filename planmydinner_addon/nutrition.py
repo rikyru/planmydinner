@@ -182,9 +182,27 @@ _COOKED_RE = re.compile(
 
 
 _PAREN_RE = re.compile(r"\([^)]*\)")
+# "lasagna con ragù e zucca", "pasta al pomodoro": il piatto è ciò che viene prima
+# di con/al/alla...; quello che segue è il condimento, non l'alimento da contare
+_DISH_LINK_RE = re.compile(r"\s(?:con|al|allo|alla|ai|agli|alle|all')\s?")
+# piatti il cui nome contiene un alimento della tabella che però non li descrive
+# ("insalata russa" non è insalata, "uova ripiene" hanno la maionese)
+_DISH_RE = re.compile(r"\b(insalata russa|ripien\w*|tonnat\w*|gratinat\w*|fritt[oaie]|impanat\w*)\b")
 
 
 def _match_table_key(name: str) -> Optional[str]:
+    if name in NUTRITION_TABLE:
+        return name
+    if _DISH_RE.search(name):
+        return None          # piatto composto: lo stima l'AI
+    link = _DISH_LINK_RE.search(name)
+    if link and link.start() > 0:
+        # solo il piatto: se non è in tabella è un piatto composto (stima AI)
+        return _match_plain_key(name[:link.start()].strip())
+    return _match_plain_key(name)
+
+
+def _match_plain_key(name: str) -> Optional[str]:
     """Chiave di tabella corrispondente al nome (parola intera, la piu' lunga vince).
     Le parentesi sono una descrizione, non l'alimento: "Impasto pizza (farina,
     acqua, lievito, sale)" non deve diventare "sale" (0 kcal). Si cerca prima

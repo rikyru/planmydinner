@@ -210,3 +210,14 @@ def test_no_cooking_oil_on_ready_meals():
     assert _skip_cooking_fat([{"name": "tramezzini tonno e maionese"}, {"name": "panino al prosciutto"}])
     assert not _skip_cooking_fat([{"name": "pizzoccheri"}])     # da cucinare
     assert not _skip_cooking_fat([{"name": "petto di pollo"}])
+
+
+def test_composite_dishes_are_not_counted_as_their_side_ingredient():
+    from planmydinner_addon.nutrition import _match_table_key as key
+    assert key("lasagna con ragù bianco e zucca") is None     # non è zucca
+    assert key("insalata russa") is None                      # non è insalata
+    assert key("uova ripiene") is None
+    assert key("pasta al pomodoro") == "pasta"
+    assert key("patate al forno") == "patate"
+    assert key("yogurt greco al caffè") == "yogurt greco"
+    assert key("zucchine") == "zucchine"
