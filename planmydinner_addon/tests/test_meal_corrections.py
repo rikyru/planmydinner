@@ -221,3 +221,30 @@ def test_composite_dishes_are_not_counted_as_their_side_ingredient():
     assert key("patate al forno") == "patate"
     assert key("yogurt greco al caffè") == "yogurt greco"
     assert key("zucchine") == "zucchine"
+
+
+def test_nutrition_preview_totals_by_course(client, setup_database):
+    body = {"profile_id": "persona_a", "ingredients": [
+        {"name": "Fiocchi di latte", "grams": 100, "per_100g": FIOCCHI, "course": "antipasto"},
+        {"name": "Pizza", "grams": 100, "per_100g": PIZZA, "course": "primo"},
+        {"name": "Altra pizza", "grams": 50, "per_100g": PIZZA, "course": "primo"}]}
+    r = client.post("/consumed-entries/nutrition-preview", json=body)
+    assert r.status_code == 200, r.text
+    n = r.json()
+    assert list(n["by_course"]) == ["antipasto", "primo"]
+    assert round(n["by_course"]["antipasto"]["kcal"]) == 67 and round(n["by_course"]["primo"]["kcal"]) == 291
+    assert round(n["kcal"]) == 358
+
+
+def test_free_meal_with_courses_replaces_logged_meal(client, setup_database):
+    _put_planned_recipe_in_slot()
+    client.post("/consumed-entries/mensa", json=_save_meal(
+        "Insalata", [{"name": "lattuga", "food_group": "verdure", "grams": 150}]))
+    assert len(_entries()) == 1
+    r = client.post(f"/simulate/choose?profile_id=persona_a&meal_type=cena&target_date={_today()}", json={
+        "name": "Cena di Natale", "as_free_meal": True, "ingredients": [
+            {"name": "Pizza", "grams": 200, "per_100g": PIZZA, "course": "primo"}]})
+    assert r.status_code == 200, r.text
+    assert _entries() == []                        # sostituita, non sommata
+    item = _slot_item()
+    assert item["food_group"] == "free_meal" and item["item_name"] == "Cena di Natale"

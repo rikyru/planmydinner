@@ -1,5 +1,5 @@
 import { defineComponent } from 'vue';
-import MensaModal from './mensa.js?v=7';
+import MensaModal from './mensa.js?v=8';
 import RoutineEditor from './routine-editor.js?v=2';
 import { macroLine } from './meal-nutrition.js?v=4';
 import { localISO } from './dates.js';

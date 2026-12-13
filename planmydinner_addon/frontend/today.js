@@ -1,8 +1,8 @@
 import { defineComponent } from 'vue';
 import { localISO } from './dates.js';
-import MensaModal from './mensa.js?v=7';
+import MensaModal from './mensa.js?v=8';
 import SimulateModal from './simulate.js?v=7';
-import RoutineStrip from './routine.js?v=16';
+import RoutineStrip from './routine.js?v=17';
 import MealNutrition, { portionFactor } from './meal-nutrition.js?v=4';
 
 const TodayView = defineComponent({

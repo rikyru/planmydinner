@@ -21,6 +21,16 @@ export async function prepareImage(file) {
     }
 }
 
+// Portate di un pasto "importante" (pranzo della domenica, cena delle feste)
+export const COURSES = [
+    { key: 'antipasto', label: '🥗 Antipasti', hint: 'es. salumi, formaggi, uova ripiene, insalata russa' },
+    { key: 'primo', label: '🍝 Primo', hint: 'es. lasagna, porzione piccola' },
+    { key: 'secondo', label: '🍖 Secondo', hint: 'es. polpettone, un pezzetto di salsiccia' },
+    { key: 'contorno', label: '🥦 Contorno', hint: 'es. patate al forno' },
+    { key: 'dolce', label: '🍰 Dolce', hint: 'es. tiramisù, una fetta di panettone' },
+    { key: 'bevande', label: '🍷 Bevande', hint: 'es. 2 calici di vino, un amaro' },
+];
+
 /**
  * Modal "pasto da foto / catalogo mensa", condiviso fra la vista Oggi e la
  * vista Settimana. Registra il consumo per (profileId, mealDate, mealType).
@@ -76,6 +86,25 @@ const MensaModal = defineComponent({
                                 {{ productLoading ? '🔎 Cerco…' : '🏷️ Codice a barre' }}
                             </button>
                         </div>
+                        <div v-if="!coursesOpen" style="margin-top:10px;">
+                            <button class="btn-secondary" :disabled="analyzing" @click="coursesOpen = true">
+                                🍽️ A portate (antipasti, primo, secondo…)
+                            </button>
+                        </div>
+                        <div v-else class="custom-form" style="margin-top:10px;">
+                            <div style="font-size:13px;font-weight:600;">🍽️ Pasto a portate — scrivi solo quelle che hai mangiato</div>
+                            <div v-for="c in courses" :key="c.key" style="margin-top:6px;">
+                                <label style="margin:0 0 2px;">{{ c.label }}</label>
+                                <input v-model="courseText[c.key]" :placeholder="c.hint" :disabled="analyzing">
+                            </div>
+                            <p class="hint" style="margin:6px 0 0;">Scrivi anche quanto («porzione piccola», «2 fette», «un bicchierino»): l'AI stima i grammi di ogni portata.</p>
+                            <div style="display:flex;gap:8px;margin-top:8px;">
+                                <button class="btn-primary" :disabled="analyzing || !coursesFilled" @click="analyzeCourses">
+                                    {{ analyzing ? '🔎 Stimo le portate…' : '✨ Analizza le portate' }}
+                                </button>
+                                <button class="btn-secondary" :disabled="analyzing" @click="coursesOpen = false">Annulla</button>
+                            </div>
+                        </div>
                         <p class="hint" style="margin:6px 0 0;">
                             Prodotto confezionato? Col codice a barre (o se è in dispensa) si usano i valori dell'etichetta.
                         </p>
@@ -104,7 +133,13 @@ const MensaModal = defineComponent({
                         <label>Nome del pasto</label>
                         <input v-model="proposal.name">
                         <label>Ingredienti stimati (correggi se serve)</label>
-                        <div v-for="(ing, idx) in proposal.ingredients" :key="idx" style="margin-bottom:6px;">
+                        <template v-for="g in groups" :key="g.key">
+                        <div v-if="g.label" style="display:flex;justify-content:space-between;align-items:baseline;margin:10px 0 4px;font-size:13px;font-weight:600;">
+                            <span>{{ g.label }}</span>
+                            <span v-if="g.nutrition" class="hint" style="margin:0;">~{{ Math.round(g.nutrition.kcal) }} kcal</span>
+                        </div>
+                        <div v-for="idx in g.rows" :key="idx" style="margin-bottom:6px;">
+                            <template v-for="ing in [proposal.ingredients[idx]]" :key="idx">
                             <div class="custom-row" style="margin-bottom:2px;">
                                 <input v-model="ing.name" style="flex:2" :readonly="!!ing.per_100g"
                                        :title="ing.per_100g ? 'Prodotto con valori da etichetta' : ''">
@@ -116,7 +151,10 @@ const MensaModal = defineComponent({
                                 ({{ Math.round(ing.per_100g.kcal) }} kcal/100 g)<template v-if="ing.matched_from">, al posto di «{{ ing.matched_from }}»</template>
                                 <a href="#" @click.prevent="unlink(ing)" style="margin-left:6px;">non è questo</a>
                             </div>
+                            </template>
                         </div>
+                        <button v-if="g.label" class="btn-secondary btn-sm" @click="addRow(g.key)">+ riga</button>
+                        </template>
                         <button class="btn-secondary btn-sm" :disabled="productLoading" @click="startScan" style="margin-top:4px;">
                             {{ productLoading ? '🔎 Cerco…' : '+ 🏷️ Aggiungi da codice a barre' }}
                         </button>
@@ -127,10 +165,14 @@ const MensaModal = defineComponent({
                             · G {{ Math.round(proposal.nutrition.fat_g) }}g
                         </div>
                     </div>
+                    <label v-if="canBeFree" style="display:flex;gap:6px;align-items:center;margin-top:10px;font-size:13px;">
+                        <input type="checkbox" v-model="asFreeMeal" style="width:auto;">
+                        🎉 Conta come pasto libero (feste, cena fuori…)
+                    </label>
                     <div style="display:flex;gap:10px;margin-top:14px;">
                         <button @click="save" class="btn-consumed"
                                 :disabled="!proposal.name || !proposal.ingredients.length || saving">
-                            {{ saving ? 'Salvataggio...' : '✓ Salva e registra' }}
+                            {{ saving ? 'Salvataggio...' : (asFreeMeal && canBeFree ? '🎉 Registra come pasto libero' : '✓ Salva e registra') }}
                         </button>
                         <button @click="proposal = null" class="btn-secondary">↩ Indietro</button>
                     </div>
@@ -170,6 +212,10 @@ const MensaModal = defineComponent({
             manualCode: '',
             productLoading: false,
             recomputing: false,
+            courses: COURSES,
+            coursesOpen: false,
+            courseText: {},
+            asFreeMeal: false,
         };
     },
     watch: {
@@ -188,6 +234,25 @@ const MensaModal = defineComponent({
         clearTimeout(this._recomputeTimer);
     },
     computed: {
+        coursesFilled() {
+            return COURSES.some(c => (this.courseText[c.key] || '').trim().length >= 2);
+        },
+        canBeFree() {
+            return this.mealType === 'pranzo' || this.mealType === 'cena';
+        },
+        // righe divise per portata (nell'ordine delle portate); senza portate un gruppo solo
+        groups() {
+            const ings = this.proposal?.ingredients || [];
+            const idx = ings.map((_, i) => i);
+            if (!ings.some(i => i.course)) return [{ key: 'all', label: null, rows: idx }];
+            const by = this.proposal.nutrition?.by_course || {};
+            const out = COURSES.map(c => ({ key: c.key, label: c.label, nutrition: by[c.key] || null,
+                                            rows: idx.filter(i => ings[i].course === c.key) }))
+                .filter(g => g.rows.length);
+            const rest = idx.filter(i => !COURSES.some(c => c.key === ings[i].course));
+            if (rest.length) out.push({ key: null, label: '➕ Altro', nutrition: null, rows: rest });
+            return out;
+        },
         slotLabel() {
             if (this.mealLabel) return this.mealLabel;
             return { pranzo: 'Pranzo', cena: 'Cena' }[this.mealType] || this.mealType;
@@ -264,6 +329,42 @@ const MensaModal = defineComponent({
             } finally {
                 this.analyzing = false;
             }
+        },
+        async analyzeCourses() {
+            const filled = COURSES.filter(c => (this.courseText[c.key] || '').trim().length >= 2);
+            if (!filled.length) return;
+            this.analyzing = true;
+            this.error = null;
+            try {
+                const params = new URLSearchParams({ profile_id: this.profileId });
+                // una stima per portata, in parallelo: ogni ingrediente sa da che portata viene
+                const parts = await Promise.all(filled.map(async c => {
+                    const text = this.courseText[c.key].trim();
+                    const resp = await window.apiFetch('/consumed-entries/text/analyze?' + params, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ description: c.label.replace(/^\S+\s/, '') + ': ' + text }),
+                    });
+                    if (!resp.ok) {
+                        const err = await resp.json().catch(() => ({}));
+                        throw new Error(c.label + ': ' + (err.detail || 'analisi fallita'));
+                    }
+                    const r = await resp.json();
+                    return (r.ingredients || []).map(i => ({ ...i, course: c.key }));
+                }));
+                const label = { pranzo: 'Pranzo', cena: 'Cena' }[this.mealType] || 'Pasto';
+                this.proposal = { name: label + ' a portate', ingredients: parts.flat(), nutrition: null };
+                // la stima (con i totali per portata) la fa il watcher
+                this.coursesOpen = false;
+            } catch (e) {
+                this.error = e.message;
+            } finally {
+                this.analyzing = false;
+            }
+        },
+        addRow(course) {
+            this.proposal.ingredients.push({ name: '', food_group: 'altro', grams: 100, course,
+                                             pantry_id: null, per_100g: null, matched_from: null });
         },
         setProposal(p) {
             this._skipRecompute = true;   // arriva già con la stima del server
@@ -363,13 +464,26 @@ const MensaModal = defineComponent({
                     name: this.proposal.name,
                     ingredients: this.proposal.ingredients.filter(i => i.name && i.grams > 0),
                 };
-                const resp = await window.apiFetch('/consumed-entries/mensa', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                });
+                let resp;
+                if (this.asFreeMeal && this.canBeFree) {
+                    // pasto libero con la stima già fatta: conta nei liberi della settimana
+                    const params = new URLSearchParams({ profile_id: this.profileId, meal_type: this.mealType,
+                                                         target_date: this.mealDate });
+                    resp = await window.apiFetch('/simulate/choose?' + params, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ name: body.name, ingredients: body.ingredients, as_free_meal: true }),
+                    });
+                } else {
+                    resp = await window.apiFetch('/consumed-entries/mensa', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(body),
+                    });
+                }
                 if (!resp.ok) throw new Error(await resp.text());
-                this.toast.add(`"${body.name}" salvato e registrato!`, 'success');
+                this.toast.add(this.asFreeMeal && this.canBeFree ? `🎉 "${body.name}" registrato come pasto libero`
+                                                                 : `"${body.name}" salvato e registrato!`, 'success');
                 this.$emit('saved');
                 this.$emit('close');
             } catch (e) {

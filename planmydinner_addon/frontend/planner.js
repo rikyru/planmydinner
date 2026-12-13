@@ -1,6 +1,6 @@
 import { defineComponent } from 'vue';
 import { localISO } from './dates.js';
-import MensaModal from './mensa.js?v=7';
+import MensaModal from './mensa.js?v=8';
 import MealNutrition, { macroLine, portionFactor } from './meal-nutrition.js?v=4';
 
 const WeekView = defineComponent({

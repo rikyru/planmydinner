@@ -1,5 +1,5 @@
 import { defineComponent } from 'vue';
-import { prepareImage } from './mensa.js?v=7';
+import { prepareImage } from './mensa.js?v=8';
 
 const Recipes = defineComponent({
     name: 'Recipes',

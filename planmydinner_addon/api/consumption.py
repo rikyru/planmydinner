@@ -312,6 +312,9 @@ class PhotoIngredient(_BaseModel):
     pantry_id: Optional[str] = None
     per_100g: Optional[dict] = None
     matched_from: Optional[str] = None   # nome stimato dall'AI prima dell'abbinamento alla dispensa
+    # portata del pasto (antipasto, primo, secondo, contorno, dolce, bevande): solo
+    # per mostrarlo diviso e coi totali per portata, il calcolo non cambia
+    course: Optional[str] = None
 
 
 class MensaMealSave(_BaseModel):
@@ -343,6 +346,8 @@ def _mensa_content(ingredients: List[PhotoIngredient], profile_id: str) -> list:
                                 "source": "pantry" if ing.pantry_id else "barcode"}
         if ing.pantry_id:
             row["pantry_id"] = ing.pantry_id
+        if ing.course:
+            row["course"] = ing.course
         out.append(row)
     return out
 
@@ -728,8 +733,19 @@ def nutrition_preview(body: NutritionPreviewBody, request: Request):
     """kcal/macro di un pasto mentre lo si corregge (grammi cambiati, righe
     aggiunte dal codice a barre): stesso calcolo del salvataggio, niente salvato."""
     gw = getattr(request.app.state, "llm_gateway", None)
-    return compute_recipe_nutrition(_mensa_content(body.ingredients, body.profile_id), body.profile_id,
-                                    llm_gateway=gw)
+    content = _mensa_content(body.ingredients, body.profile_id)
+    result = compute_recipe_nutrition(content, body.profile_id, llm_gateway=gw)
+    courses = []
+    for row in content:
+        if row.get("course") and row["course"] not in courses:
+            courses.append(row["course"])
+    if result and courses:
+        # totali per portata (le righe senza portata restano solo nel totale)
+        result["by_course"] = {
+            c: compute_recipe_nutrition([r for r in content if r.get("course") == c], body.profile_id,
+                                        llm_gateway=gw)
+            for c in courses}
+    return result
 
 
 @router.get("/product/{code}")

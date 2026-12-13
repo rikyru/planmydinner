@@ -588,6 +588,11 @@ def choose_meal(body: ChooseBody, profile_id: str, meal_type: str,
                 "is_estimated_unit": False, "alternatives": [], "recipe_id": cand.id}
     db.add(cand)
     db.commit()
+    if body.as_free_meal:
+        # un pranzo/cena già registrato per quello slot viene sostituito dal pasto
+        # libero, non sommato
+        from .consumption import _clear_main_slot_entries
+        _clear_main_slot_entries(db, profile_id, d.isoformat(), meal_type)
     plan = ensure_plan_for_date(db, profile_id, d, body.profile_id_B)
     updated = copy.deepcopy(plan.daily_plans)
     if not _set_day_slot(updated, d.isoformat(), meal_type, item):
