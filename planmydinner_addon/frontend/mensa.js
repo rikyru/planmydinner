@@ -166,6 +166,8 @@ const MensaModal = defineComponent({
                                 {{ ing.pantry_id ? '🥫 dalla dispensa' : '🏷️ dal codice a barre' }} · valori dell'etichetta
                                 ({{ Math.round(ing.per_100g.kcal) }} kcal/100 g)<template v-if="ing.matched_from">, al posto di «{{ ing.matched_from }}»</template>
                                 <a href="#" @click.prevent="unlink(ing)" style="margin-left:6px;">non è questo</a>
+                                <a v-if="!ing.pantry_id && ing.barcode" href="#" @click.prevent="addToPantry(ing)"
+                                   style="margin-left:6px;" title="Salva il prodotto in dispensa: da qui in poi si scala quando lo mangi">＋ aggiungi in dispensa</a>
                             </div>
                             </template>
                         </div>
@@ -527,7 +529,8 @@ const MensaModal = defineComponent({
                     return;
                 }
                 const row = { name: p.name, food_group: 'altro', grams: p.grams || 100,
-                              pantry_id: p.pantry_id, per_100g: p.per_100g, matched_from: null };
+                              pantry_id: p.pantry_id, per_100g: p.per_100g, matched_from: null,
+                              barcode: p.barcode || code, pack_g: p.grams || null };
                 const short = (p.name || '').split('·')[0].trim() || p.name;
                 if (this.proposal) {
                     this.proposal.ingredients.push(row);
@@ -540,6 +543,24 @@ const MensaModal = defineComponent({
                 this.toast.add('Errore: ' + e.message, 'error');
             } finally {
                 this.productLoading = false;
+            }
+        },
+        async addToPantry(ing) {
+            // il prodotto scansionato non era in dispensa: lo si salva con i valori
+            // dell'etichetta e la confezione intera, così il pasto poi lo scala
+            try {
+                const resp = await window.apiFetch('/pantry/items', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: ing.name, quantity: ing.pack_g || ing.grams || 100, unit: 'g',
+                                           barcode: ing.barcode, nutrition: ing.per_100g }),
+                });
+                const item = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(item.detail || resp.statusText);
+                ing.pantry_id = item.id;
+                this.toast.add('«' + ((ing.name || '').split('·')[0].trim()) + '» aggiunto in dispensa', 'success');
+            } catch (e) {
+                this.toast.add('Errore: ' + e.message, 'error');
             }
         },
         async save() {

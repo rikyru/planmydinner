@@ -1,6 +1,6 @@
 import { defineComponent } from 'vue';
 import { localISO } from './dates.js';
-import MensaModal from './mensa.js?v=9';
+import MensaModal from './mensa.js?v=10';
 
 /**
  * Vista Storico: diario settimanale con kcal/macro per giorno
