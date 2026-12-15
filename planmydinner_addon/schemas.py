@@ -163,7 +163,9 @@ class IngredientNutrition(BaseModel):
     carbs_g: Optional[float] = None
     fat_g: Optional[float] = None
     # table_cooked: valore di tabella riportato al peso da cotto (vedi _COOKED_YIELD)
-    source: Optional[str] = Field(default=None, pattern="^(table|table_cooked|llm|manual)$")
+    # anche pantry/etichetta/barcode/stima (pasti da foto e dalla dispensa): è solo
+    # un'etichetta, niente elenco chiuso — un valore nuovo rompeva la lettura dei pasti
+    source: Optional[str] = None
 
 class RecipeIngredient(BaseModel):
     name: str
